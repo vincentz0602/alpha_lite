@@ -22,7 +22,11 @@ class StorageManager:
         self.historical_fx_path = self.base_dir / "historical_fx.csv"
         self.cashflows_path = self.base_dir / "cashflows.csv"
         self.cached_prices_path = self.base_dir / "cached_prices.csv"
+        self.provider_cache_path = self.base_dir / "provider_cache.csv"
         self.portfolio_groups_path = self.base_dir / "portfolio_groups.json"
+        self.asset_visibility_path = self.base_dir / "asset_visibility.csv"
+        self.rebalance_events_path = self.base_dir / "rebalance_events.csv"
+        self.rebalance_orders_path = self.base_dir / "rebalance_orders.csv"
         self.trade_undo_stack_path = self.base_dir / "trade_undo_stack.json"
         self.trade_redo_stack_path = self.base_dir / "trade_redo_stack.json"
         self.trade_action_log_path = self.base_dir / "trade_action_log.jsonl"
@@ -32,7 +36,25 @@ class StorageManager:
         """Create a backup of current data files before mutation."""
         self.backup_dir.mkdir(parents=True, exist_ok=True)
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-        for p in [self.snapshots_path, self.valuations_path, self.trades_path, self.cashflows_path, self.config_path, self.fee_policy_path, self.historical_prices_path, self.historical_fx_path, self.cached_prices_path, self.portfolio_groups_path, self.trade_undo_stack_path, self.trade_redo_stack_path, self.trade_action_log_path]:
+        for p in [
+            self.snapshots_path,
+            self.valuations_path,
+            self.trades_path,
+            self.cashflows_path,
+            self.config_path,
+            self.fee_policy_path,
+            self.historical_prices_path,
+            self.historical_fx_path,
+            self.cached_prices_path,
+            self.provider_cache_path,
+            self.portfolio_groups_path,
+            self.asset_visibility_path,
+            self.rebalance_events_path,
+            self.rebalance_orders_path,
+            self.trade_undo_stack_path,
+            self.trade_redo_stack_path,
+            self.trade_action_log_path,
+        ]:
             if p.exists():
                 shutil.copy2(p, self.backup_dir / f"{p.name}.{ts}.bak")
 

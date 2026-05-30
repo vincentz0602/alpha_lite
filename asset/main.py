@@ -9,9 +9,6 @@ sys.path.append(str(Path(__file__).parent.parent))
 sys.path.append(str(Path(__file__).parent))
 
 from config import ONEDRIVE_DIR, REPORT_PATH
-from storage.manager import StorageManager
-from domain.analyzer import AssetAnalyzer
-from providers.bootstrap import register_standard_providers
 
 import uvicorn
 from app.api import app as fastapi_app, asset_analyzer, storage_mgr
@@ -24,18 +21,9 @@ def setup(clear_cache=False):
         print(f"Clearing cache at {cache_path}...")
         os.remove(cache_path)
 
-    # 1. Initialize Storage
-    storage = StorageManager(ONEDRIVE_DIR)
-    
-    # 2. Register Providers
-    register_standard_providers(REPORT_PATH, ONEDRIVE_DIR / "cached_prices.csv")
-    
-    # 3. Initialize Analyzer
-    analyzer = AssetAnalyzer(storage)
-    
-    # 4. Inject into API module
-    api_module.storage_mgr = storage
-    api_module.asset_analyzer = analyzer
+    api_module.configure_runtime_storage(ONEDRIVE_DIR)
+    analyzer = api_module.asset_analyzer
+    storage = api_module.storage_mgr
     
     return analyzer, storage
 

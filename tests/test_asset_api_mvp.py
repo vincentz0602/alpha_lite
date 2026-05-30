@@ -1,0 +1,627 @@
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+ASSET_DIR = ROOT / "asset"
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+if str(ASSET_DIR) not in sys.path:
+    sys.path.insert(0, str(ASSET_DIR))
+
+import app.api as api
+from storage.manager import StorageManager
+from providers.contracts import ProviderResult
+
+
+class AssetApiMvpTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.storage = StorageManager(self._tmp.name)
+        self.storage.init_defaults()
+        api.storage_mgr = self.storage
+        api.asset_analyzer = None
+        api._live_storage_mgr = self.storage
+        api._debug_storage_mgr = StorageManager(Path(self._tmp.name) / "debug")
+        api._active_data_mode = "live"
+        api._provider_cache.clear()
+
+        self._orig_fetch_fx_rate = api._fetch_fx_rate
+        self._orig_latest_asset_price = api._latest_asset_price
+        self._orig_latest_asset_fx = api._latest_asset_fx
+        self._orig_registry_fetch = api.registry.fetch
+
+        api._fetch_fx_rate = lambda currency, target_currency, as_of=None: {
+            "ok": True,
+            "rate": 7.2 if str(currency).upper() == "USD" else 1.0,
+            "source": "test",
+            "date": "2026-05-30",
+            "raw": {},
+        }
+        api._latest_asset_price = lambda asset_code, market, currency, fallback_price: fallback_price or 100.0
+        api._latest_asset_fx = lambda currency, fallback_fx: fallback_fx or (7.2 if str(currency).upper() == "USD" else 1.0)
+
+    def tearDown(self):
+        api._fetch_fx_rate = self._orig_fetch_fx_rate
+        api._latest_asset_price = self._orig_latest_asset_price
+        api._latest_asset_fx = self._orig_latest_asset_fx
+        api.registry.fetch = self._orig_registry_fetch
+        api._provider_cache.clear()
+        api._live_storage_mgr = None
+        api._debug_storage_mgr = None
+        api._active_data_mode = "live"
+        self._tmp.cleanup()
+
+    def test_trade_accepts_note_alias_and_persists_notes_column(self):
+        response = api.add_trade(api.TradeEntry(
+            trade_date="2026-05-30",
+            asset_code="PDD",
+            asset_name="PDD",
+            market="美股",
+            currency="USD",
+            side="BUY",
+            quantity=1,
+            price=100,
+            note="opened with note alias",
+        ))
+
+        self.assertEqual(response["status"], "success")
+        trades = api.get_trades("PDD")
+        self.assertEqual(len(trades), 1)
+        self.assertEqual(trades[0]["notes"], "opened with note alias")
+        self.assertEqual(trades[0]["source_type"], "manual_trade")
+
+    def test_archive_closed_asset_keeps_history_but_hides_from_current_assets(self):
+        api.add_trade(api.TradeEntry(
+            trade_date="2026-05-30",
+            asset_code="PDD",
+            asset_name="PDD",
+            market="美股",
+            currency="USD",
+            side="BUY",
+            quantity=2,
+            price=100,
+        ))
+        api.add_trade(api.TradeEntry(
+            trade_date="2026-05-30",
+            asset_code="PDD",
+            asset_name="PDD",
+            market="美股",
+            currency="USD",
+            side="SELL",
+            quantity=2,
+            price=120,
+        ))
+
+        all_assets = api.get_assets(include_hidden=True)
+        pdd_asset = next(row for row in all_assets if row["asset_code"] == "PDD")
+        result = api.delete_asset(str(pdd_asset["uid"]))
+
+        self.assertEqual(result["status"], "success")
+        self.assertIn("Archived", result["message"])
+        hidden_assets = api.get_assets()
+        self.assertFalse(any(row["asset_code"] == "PDD" for row in hidden_assets))
+        visible_all = api.get_assets(include_hidden=True)
+        archived_row = next(row for row in visible_all if row["asset_code"] == "PDD")
+        self.assertEqual(archived_row["visibility"], "ARCHIVED")
+        self.assertEqual(archived_row["visibility_reason"], "hidden from current assets")
+        trades = api.get_trades("PDD")
+        self.assertEqual(len(trades), 2)
+
+    def test_provider_cache_persists_non_live_and_skips_live(self):
+        previous_close_key = (
+            "PRICE", "PDD", "US", "EQUITY", "USD", None, "2026-05-30",
+            ("price",), (("price_kind", "previous_close"),), ("fmp",),
+        )
+        live_key = (
+            "PRICE", "PDD", "US", "EQUITY", "USD", None, "2026-05-30",
+            ("price",), (("price_kind", "live"),), ("fmp",),
+        )
+        result = ProviderResult.success("fmp", {"price": 123}, raw={"date": "2026-05-30"})
+
+        api._set_provider_cache(previous_close_key, result)
+        self.assertTrue(self.storage.provider_cache_path.exists())
+        disk_text_before = self.storage.provider_cache_path.read_text(encoding="utf-8")
+        self.assertIn("previous_close", disk_text_before)
+
+        api._provider_cache.clear()
+        cached = api._get_provider_cache(previous_close_key)
+        self.assertIsNotNone(cached)
+        self.assertTrue(cached.ok)
+        self.assertEqual(cached.source, "fmp")
+
+        api._set_provider_cache(live_key, result)
+        disk_text_after = self.storage.provider_cache_path.read_text(encoding="utf-8")
+        self.assertEqual(disk_text_before, disk_text_after)
+        self.assertNotIn('"live"', disk_text_after)
+
+    def test_rebalance_save_execute_and_undo_restores_plan_state(self):
+        api.update_portfolio_groups([
+            api.PortfolioGroup(
+                id="g1",
+                name="PDD + BTG",
+                members=[
+                    api.PortfolioGroupMember(asset_code="PDD", target_pct=50),
+                    api.PortfolioGroupMember(asset_code="BTG", target_pct=50),
+                ],
+            )
+        ])
+
+        api.add_or_update_asset(api.AssetEntry(
+            layer="第三层",
+            asset_type="单只股票 (Stock)",
+            asset_code="PDD",
+            asset_name="PDD",
+            market="美股",
+            currency="USD",
+            quantity=10,
+            price=100,
+            fx_rate=7.2,
+            record_date="2026-05-30",
+        ))
+        api.add_or_update_asset(api.AssetEntry(
+            layer="第三层",
+            asset_type="单只股票 (Stock)",
+            asset_code="BTG",
+            asset_name="BTG",
+            market="美股",
+            currency="USD",
+            quantity=5,
+            price=50,
+            fx_rate=7.2,
+            record_date="2026-05-30",
+        ))
+
+        saved = api.save_rebalance(api.RebalanceSaveRequest(group_id="g1", note="plan note"))
+        self.assertEqual(saved["status"], "success")
+        rebalance_id = saved["data"]["rebalance_id"]
+        detail_before = api.get_rebalance_detail(rebalance_id)
+        self.assertEqual(detail_before["data"]["status"], "PLANNED")
+
+        executed = api.execute_rebalance(rebalance_id, api.RebalanceExecuteRequest(trade_date="2026-05-30", note="exec note"))
+        self.assertEqual(executed["status"], "success")
+
+        rebalance_trades = [row for row in api.get_trades() if row.get("source_type") == "rebalance_execution"]
+        self.assertTrue(rebalance_trades)
+        self.assertTrue(all(row.get("source_id") == rebalance_id for row in rebalance_trades))
+
+        undo_result = api.undo_trade_action()
+        self.assertEqual(undo_result["status"], "success")
+        detail_after_undo = api.get_rebalance_detail(rebalance_id)
+        self.assertEqual(detail_after_undo["data"]["status"], "PLANNED")
+        rebalance_trades_after_undo = [row for row in api.get_trades() if row.get("source_type") == "rebalance_execution"]
+        self.assertFalse(rebalance_trades_after_undo)
+
+        redo_result = api.redo_trade_action()
+        self.assertEqual(redo_result["status"], "success")
+        detail_after_redo = api.get_rebalance_detail(rebalance_id)
+        self.assertEqual(detail_after_redo["data"]["status"], "EXECUTED")
+
+    def test_delete_planned_rebalance_removes_saved_plan(self):
+        api.update_portfolio_groups([
+            api.PortfolioGroup(
+                id="g1",
+                name="PDD + BTG",
+                members=[
+                    api.PortfolioGroupMember(asset_code="PDD", target_pct=50),
+                    api.PortfolioGroupMember(asset_code="BTG", target_pct=50),
+                ],
+            )
+        ])
+
+        api.add_or_update_asset(api.AssetEntry(
+            layer="第三层",
+            asset_type="单只股票 (Stock)",
+            asset_code="PDD",
+            asset_name="PDD",
+            market="美股",
+            currency="USD",
+            quantity=10,
+            price=100,
+            fx_rate=7.2,
+            record_date="2026-05-30",
+        ))
+        api.add_or_update_asset(api.AssetEntry(
+            layer="第三层",
+            asset_type="单只股票 (Stock)",
+            asset_code="BTG",
+            asset_name="BTG",
+            market="美股",
+            currency="USD",
+            quantity=5,
+            price=50,
+            fx_rate=7.2,
+            record_date="2026-05-30",
+        ))
+
+        saved = api.save_rebalance(api.RebalanceSaveRequest(group_id="g1", note="plan note"))
+        rebalance_id = saved["data"]["rebalance_id"]
+
+        deleted = api.delete_rebalance(rebalance_id)
+        self.assertEqual(deleted["status"], "success")
+        self.assertFalse(any(row["rebalance_id"] == rebalance_id for row in api.get_rebalances()))
+        with self.assertRaises(api.HTTPException):
+            api.get_rebalance_detail(rebalance_id)
+
+    def test_delete_executed_rebalance_removes_trades_and_plan(self):
+        api.update_portfolio_groups([
+            api.PortfolioGroup(
+                id="g1",
+                name="PDD + BTG",
+                members=[
+                    api.PortfolioGroupMember(asset_code="PDD", target_pct=50),
+                    api.PortfolioGroupMember(asset_code="BTG", target_pct=50),
+                ],
+            )
+        ])
+
+        api.add_or_update_asset(api.AssetEntry(
+            layer="第三层",
+            asset_type="单只股票 (Stock)",
+            asset_code="PDD",
+            asset_name="PDD",
+            market="美股",
+            currency="USD",
+            quantity=10,
+            price=100,
+            fx_rate=7.2,
+            record_date="2026-05-30",
+        ))
+        api.add_or_update_asset(api.AssetEntry(
+            layer="第三层",
+            asset_type="单只股票 (Stock)",
+            asset_code="BTG",
+            asset_name="BTG",
+            market="美股",
+            currency="USD",
+            quantity=5,
+            price=50,
+            fx_rate=7.2,
+            record_date="2026-05-30",
+        ))
+
+        saved = api.save_rebalance(api.RebalanceSaveRequest(group_id="g1", note="plan note"))
+        rebalance_id = saved["data"]["rebalance_id"]
+        api.execute_rebalance(rebalance_id, api.RebalanceExecuteRequest(trade_date="2026-05-30", note="exec note"))
+
+        deleted = api.delete_rebalance(rebalance_id)
+        self.assertEqual(deleted["status"], "success")
+        self.assertFalse(any(row["rebalance_id"] == rebalance_id for row in api.get_rebalances()))
+        self.assertFalse(any(
+            row.get("source_type") == "rebalance_execution" and row.get("source_id") == rebalance_id
+            for row in api.get_trades()
+        ))
+        with self.assertRaises(api.HTTPException):
+            api.get_rebalance_detail(rebalance_id)
+
+    def test_rebalance_preview_uses_local_currency_and_override_values(self):
+        api.update_portfolio_groups([
+            api.PortfolioGroup(
+                id="g1",
+                name="PDD + BTG",
+                members=[
+                    api.PortfolioGroupMember(asset_code="PDD", target_pct=50),
+                    api.PortfolioGroupMember(asset_code="BTG", target_pct=50),
+                ],
+            )
+        ])
+
+        api.add_or_update_asset(api.AssetEntry(
+            layer="第三层",
+            asset_type="单只股票 (Stock)",
+            asset_code="PDD",
+            asset_name="PDD",
+            market="美股",
+            currency="USD",
+            quantity=10,
+            price=100,
+            fx_rate=7.2,
+            record_date="2026-05-30",
+        ))
+        api.add_or_update_asset(api.AssetEntry(
+            layer="第三层",
+            asset_type="单只股票 (Stock)",
+            asset_code="BTG",
+            asset_name="BTG",
+            market="美股",
+            currency="USD",
+            quantity=5,
+            price=50,
+            fx_rate=7.2,
+            record_date="2026-05-30",
+        ))
+
+        preview = api.preview_rebalance(api.RebalancePreviewRequest(
+            group_id="g1",
+            cash_delta=50,
+            order_overrides=[
+                {"asset_code": "PDD", "current_price": 120, "current_quantity": 8, "target_weight": 60},
+                {"asset_code": "BTG", "target_weight": 40},
+            ],
+        ))
+
+        self.assertEqual(preview["status"], "success")
+        data = preview["data"]
+        self.assertEqual(data["base_currency"], "LOCAL")
+        self.assertEqual(data["total_value"], 1210.0)
+        self.assertEqual(data["target_total_value"], 1260.0)
+        self.assertEqual(data["target_weight_total"], 1.0)
+
+        orders = {row["asset_code"]: row for row in data["orders"]}
+        self.assertEqual(orders["PDD"]["current_price"], 120.0)
+        self.assertEqual(orders["PDD"]["current_quantity"], 8.0)
+        self.assertEqual(orders["PDD"]["target_weight"], 0.6)
+        self.assertEqual(orders["PDD"]["target_value"], 756.0)
+        self.assertEqual(orders["PDD"]["delta_value"], -204.0)
+        self.assertEqual(orders["PDD"]["suggested_quantity"], 1.7)
+
+        saved = api.save_rebalance(api.RebalanceSaveRequest(
+            group_id="g1",
+            reason="rebalance",
+            note="local mode",
+            order_overrides=[
+                {"asset_code": "PDD", "current_price": 120, "current_quantity": 8, "target_weight": 60},
+                {"asset_code": "BTG", "target_weight": 40},
+            ],
+        ))
+        self.assertEqual(saved["status"], "success")
+        saved_orders = {row["asset_code"]: row for row in saved["data"]["orders"]}
+        self.assertEqual(saved_orders["PDD"]["current_price"], 120.0)
+        self.assertEqual(saved_orders["PDD"]["current_quantity"], 8.0)
+
+    def test_debug_mode_clones_live_data_and_keeps_changes_isolated(self):
+        api.add_trade(api.TradeEntry(
+            trade_date="2026-05-30",
+            asset_code="PDD",
+            asset_name="PDD",
+            market="美股",
+            currency="USD",
+            side="BUY",
+            quantity=1,
+            price=100,
+            note="live trade",
+        ))
+        api.update_portfolio_groups([
+            api.PortfolioGroup(
+                id="live-group",
+                name="Live Group",
+                members=[api.PortfolioGroupMember(asset_code="PDD", target_pct=100)],
+            )
+        ])
+
+        switched = api.update_runtime_mode(api.RuntimeModeUpdate(mode="debug", clone_live=True))
+        self.assertEqual(switched["status"], "success")
+        self.assertEqual(switched["data"]["mode"], "debug")
+
+        debug_trades = api.get_trades()
+        self.assertEqual(len(debug_trades), 1)
+        self.assertEqual(debug_trades[0]["notes"], "live trade")
+
+        api.add_trade(api.TradeEntry(
+            trade_date="2026-05-31",
+            asset_code="BTG",
+            asset_name="BTG",
+            market="美股",
+            currency="USD",
+            side="BUY",
+            quantity=2,
+            price=50,
+            note="debug trade",
+        ))
+        api.update_portfolio_groups([
+            api.PortfolioGroup(
+                id="debug-group",
+                name="Debug Group",
+                members=[api.PortfolioGroupMember(asset_code="BTG", target_pct=100)],
+            )
+        ])
+
+        back_live = api.update_runtime_mode(api.RuntimeModeUpdate(mode="live"))
+        self.assertEqual(back_live["data"]["mode"], "live")
+        live_trades = api.get_trades()
+        self.assertEqual(len(live_trades), 1)
+        self.assertEqual(live_trades[0]["asset_code"], "PDD")
+        live_groups = api.get_portfolio_groups()
+        self.assertEqual(len(live_groups), 1)
+        self.assertEqual(live_groups[0]["id"], "live-group")
+
+        api.update_runtime_mode(api.RuntimeModeUpdate(mode="debug"))
+        debug_groups = api.get_portfolio_groups()
+        debug_trades_again = api.get_trades()
+        self.assertEqual(len(debug_trades_again), 2)
+        self.assertTrue(any(row["asset_code"] == "BTG" for row in debug_trades_again))
+        self.assertEqual(debug_groups[0]["id"], "debug-group")
+
+    def test_runtime_mode_persists_debug_across_reconfigure(self):
+        debug_path = Path(self._tmp.name) / "debug"
+
+        switched = api.update_runtime_mode(api.RuntimeModeUpdate(mode="debug", clone_live=True))
+        self.assertEqual(switched["data"]["mode"], "debug")
+
+        api.configure_runtime_storage(self.storage.base_dir, debug_path)
+
+        mode_after_restart = api.get_runtime_mode()
+        self.assertEqual(mode_after_restart["data"]["mode"], "debug")
+        self.assertEqual(Path(mode_after_restart["data"]["live_base_dir"]), self.storage.base_dir)
+        self.assertEqual(Path(mode_after_restart["data"]["debug_base_dir"]), debug_path)
+
+    def test_rebalance_save_execute_in_debug_does_not_touch_live_files(self):
+        debug_path = Path(self._tmp.name) / "debug"
+
+        api.update_portfolio_groups([
+            api.PortfolioGroup(
+                id="g1",
+                name="PDD + BTG",
+                members=[
+                    api.PortfolioGroupMember(asset_code="PDD", target_pct=20),
+                    api.PortfolioGroupMember(asset_code="BTG", target_pct=80),
+                ],
+            )
+        ])
+
+        api.add_or_update_asset(api.AssetEntry(
+            layer="第三层",
+            asset_type="单只股票 (Stock)",
+            asset_code="PDD",
+            asset_name="PDD",
+            market="美股",
+            currency="USD",
+            quantity=10,
+            price=100,
+            fx_rate=7.2,
+            record_date="2026-05-30",
+        ))
+        api.add_or_update_asset(api.AssetEntry(
+            layer="第三层",
+            asset_type="单只股票 (Stock)",
+            asset_code="BTG",
+            asset_name="BTG",
+            market="美股",
+            currency="USD",
+            quantity=5,
+            price=50,
+            fx_rate=7.2,
+            record_date="2026-05-30",
+        ))
+
+        live_rebalance_before = self.storage.rebalance_events_path.read_text(encoding="utf-8") if self.storage.rebalance_events_path.exists() else None
+        live_trades_before = self.storage.trades_path.read_text(encoding="utf-8") if self.storage.trades_path.exists() else None
+
+        api.update_runtime_mode(api.RuntimeModeUpdate(mode="debug", clone_live=True))
+        saved = api.save_rebalance(api.RebalanceSaveRequest(group_id="g1", note="debug plan"))
+        rebalance_id = saved["data"]["rebalance_id"]
+        executed = api.execute_rebalance(rebalance_id, api.RebalanceExecuteRequest(trade_date="2026-05-30", note="debug exec"))
+        self.assertEqual(executed["status"], "success")
+
+        api.update_runtime_mode(api.RuntimeModeUpdate(mode="live"))
+        live_rebalance_after = self.storage.rebalance_events_path.read_text(encoding="utf-8") if self.storage.rebalance_events_path.exists() else None
+        live_trades_after = self.storage.trades_path.read_text(encoding="utf-8") if self.storage.trades_path.exists() else None
+
+        self.assertEqual(live_rebalance_after, live_rebalance_before)
+        self.assertEqual(live_trades_after, live_trades_before)
+
+        api.update_runtime_mode(api.RuntimeModeUpdate(mode="debug"))
+        debug_events_path = StorageManager(debug_path).rebalance_events_path
+        debug_trades_path = StorageManager(debug_path).trades_path
+        self.assertTrue(debug_events_path.exists())
+        self.assertIn(rebalance_id, debug_events_path.read_text(encoding="utf-8"))
+        self.assertIn("rebalance_execution", debug_trades_path.read_text(encoding="utf-8"))
+
+    def test_current_prices_foreign_asset_keeps_non_zero_fx_and_local_values(self):
+        def fake_fetch(request, allowed_provider_ids=None):
+            if request.category.value == "FX":
+                return ProviderResult.success("fmp", {"rate": 7.2}, raw={"date": "2026-05-30"})
+            if request.category.value == "PRICE":
+                return ProviderResult.success("fmp", {"price": 110}, raw={"date": "2026-05-30", "price_kind": "previous_close"})
+            return ProviderResult.failure("fmp", "unsupported")
+
+        api.registry.fetch = fake_fetch
+        api.add_or_update_asset(api.AssetEntry(
+            layer="第三层",
+            asset_type="单只股票 (Stock)",
+            asset_code="PDD",
+            asset_name="PDD",
+            market="美股",
+            currency="USD",
+            quantity=2,
+            price=100,
+            fx_rate=7.0,
+            record_date="2026-05-30",
+        ))
+
+        rows = api.get_current_prices()
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["currency"], "USD")
+        self.assertEqual(row["fx_rate"], 7.2)
+        self.assertEqual(row["current_price"], 110.0)
+        self.assertEqual(row["current_value_local"], 220.0)
+        self.assertEqual(row["cost_value_local"], 200.0)
+        self.assertEqual(row["gain_local"], 20.0)
+        self.assertEqual(row["current_value_cny"], 1584.0)
+        self.assertEqual(row["gain_cny"], 144.0)
+
+    def test_current_prices_uses_recorded_fx_when_provider_fx_fails(self):
+        api._fetch_fx_rate = lambda currency, target_currency, as_of=None: {
+            "ok": False,
+            "rate": None,
+            "source": "fmp",
+            "date": "",
+            "error": "weekend fx unavailable",
+        }
+
+        def fake_fetch(request, allowed_provider_ids=None):
+            if request.category.value == "PRICE":
+                return ProviderResult.success("fmp", {"price": 110}, raw={"date": "2026-05-30", "price_kind": "previous_close"})
+            return ProviderResult.failure("fmp", "unsupported")
+
+        api.registry.fetch = fake_fetch
+        api.add_or_update_asset(api.AssetEntry(
+            layer="第三层",
+            asset_type="单只股票 (Stock)",
+            asset_code="PDD",
+            asset_name="PDD",
+            market="美股",
+            currency="USD",
+            quantity=2,
+            price=100,
+            fx_rate=7.0,
+            record_date="2026-05-30",
+        ))
+
+        rows = api.get_current_prices()
+        row = rows[0]
+        self.assertEqual(row["fx_rate"], 7.0)
+        self.assertEqual(row["fx_source"], "recorded_close")
+        self.assertIn("fallback to recorded fx", row["fx_error"])
+        self.assertEqual(row["current_value_cny"], 1540.0)
+        self.assertEqual(row["price_source"], "fmp 最近收盘")
+
+    def test_fx_is_fetched_once_per_day_and_saved_to_historical_fx(self):
+        api._fetch_fx_rate = self._orig_fetch_fx_rate
+        calls = []
+
+        def fake_fetch(request, allowed_provider_ids=None):
+            calls.append((request.currency, request.target_currency, request.as_of.isoformat() if request.as_of else None))
+            if request.category.value == "FX":
+                return ProviderResult.success("fmp", 7.2, request.as_of, raw={"date": "2026-05-30"})
+            return ProviderResult.failure("fmp", "unsupported")
+
+        api.registry.fetch = fake_fetch
+
+        first = api._fetch_fx_rate("USD", "CNY")
+        second = api._fetch_fx_rate("USD", "CNY")
+
+        self.assertTrue(first["ok"])
+        self.assertTrue(second["ok"])
+        self.assertEqual(first["rate"], 7.2)
+        self.assertEqual(second["rate"], 7.2)
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(self.storage.historical_fx_path.exists())
+        fx_df = api._read_historical_fx_df()
+        self.assertEqual(len(fx_df), 1)
+        self.assertEqual(str(fx_df.iloc[0]["currency"]), "USD")
+        self.assertEqual(str(fx_df.iloc[0]["target_currency"]), "CNY")
+
+    def test_fx_falls_back_to_latest_saved_historical_value(self):
+        api._fetch_fx_rate = self._orig_fetch_fx_rate
+        api._save_historical_fx("USD", "CNY", api.date(2026, 5, 29), 7.18, "fmp")
+
+        def fake_fetch(request, allowed_provider_ids=None):
+            if request.category.value == "FX":
+                return ProviderResult.failure("fmp", "holiday fx unavailable")
+            return ProviderResult.failure("fmp", "unsupported")
+
+        api.registry.fetch = fake_fetch
+
+        result = api._fetch_fx_rate("USD", "CNY", api.date(2026, 5, 30))
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["rate"], 7.18)
+        self.assertEqual(result["date"], "2026-05-29")
+        self.assertEqual(result["source"], "fmp")
+        self.assertTrue(result.get("stale"))
+
+
+if __name__ == "__main__":
+    unittest.main()

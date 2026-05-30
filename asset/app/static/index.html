@@ -9,21 +9,50 @@
     <script src="https://cdn.plot.ly/plotly-2.32.0.min.js"></script>
 </head>
 <body class="bg-gray-50 text-gray-800">
-    <div id="app" class="max-w-6xl mx-auto p-6 relative">
+    <div id="app" class="max-w-6xl mx-auto p-6 relative" :class="runtimeMode === 'debug' ? 'bg-amber-50/60' : ''">
+        <div v-if="runtimeMode === 'debug'" class="mb-4 rounded-lg border-2 border-amber-300 bg-amber-100 px-4 py-3 shadow-sm">
+            <div class="flex flex-col md:flex-row md:items-center md:justify-between gap-2">
+                <div>
+                    <div class="text-sm font-extrabold tracking-wide text-amber-800">DEBUG MODE</div>
+                    <div class="text-sm text-amber-900">当前页面上的新增、删除、调仓、归档、组合配置修改都只会写入 debug 数据源，不会影响正式数据。</div>
+                </div>
+                <div class="text-xs text-amber-800 break-all" v-if="runtimeInfo && runtimeInfo.debug_base_dir">{{ runtimeInfo.debug_base_dir }}</div>
+            </div>
+        </div>
         <!-- 头部与汇率 -->
-        <div class="flex flex-col md:flex-row justify-between items-center mb-8 border-b pb-4">
+        <div class="flex flex-col md:flex-row justify-between items-center mb-8 border-b pb-4 gap-4">
             <h1 class="text-3xl font-bold text-center text-blue-800 mb-4 md:mb-0">资产管理系统 (Alpha-Lite Tracking)</h1>
-            <div class="flex items-center space-x-2 bg-white p-2 rounded shadow-sm">
-                <span class="text-sm font-semibold">全局汇率(最近收盘):</span>
-                <div class="flex items-center">
-                    <span class="text-xs text-gray-500 mr-1">USD</span>
-                    <input type="number" step="0.0001" v-model="globalUsd" class="w-20 p-1 border rounded text-sm focus:ring-blue-500 font-bold text-blue-700">
+            <div class="flex flex-col items-stretch md:items-end gap-2 w-full md:w-auto">
+                <div class="p-3 rounded shadow-sm border text-sm" :class="runtimeMode === 'debug' ? 'bg-amber-100 border-amber-300' : 'bg-white border-gray-200'">
+                    <div class="flex flex-col md:flex-row md:items-center md:justify-between gap-2">
+                        <div>
+                            <div class="text-xs text-gray-500">当前数据源</div>
+                            <div class="flex items-center gap-2 mt-1">
+                                <span class="px-2 py-1 rounded text-xs font-bold" :class="runtimeMode === 'debug' ? 'bg-amber-100 text-amber-700' : 'bg-emerald-100 text-emerald-700'">
+                                    {{ runtimeMode === 'debug' ? 'DEBUG' : 'LIVE' }}
+                                </span>
+                                <span class="text-xs text-gray-500" v-if="runtimeInfo">{{ runtimeMode === 'debug' ? runtimeInfo.debug_base_dir : runtimeInfo.live_base_dir }}</span>
+                            </div>
+                        </div>
+                        <div class="flex flex-wrap gap-2">
+                            <button @click="setRuntimeMode('live')" :disabled="runtimeLoading || runtimeMode === 'live'" class="bg-white border border-gray-300 text-gray-700 px-3 py-1 rounded text-xs font-bold hover:bg-gray-100 disabled:opacity-50">切回正式</button>
+                            <button @click="setRuntimeMode('debug')" :disabled="runtimeLoading || runtimeMode === 'debug'" class="bg-amber-500 text-white px-3 py-1 rounded text-xs font-bold hover:bg-amber-600 disabled:opacity-50">进入 Debug</button>
+                            <button @click="setRuntimeMode('debug', true)" :disabled="runtimeLoading" class="bg-slate-700 text-white px-3 py-1 rounded text-xs font-bold hover:bg-slate-800 disabled:opacity-50">重置 Debug 副本</button>
+                        </div>
+                    </div>
                 </div>
-                <div class="flex items-center">
-                    <span class="text-xs text-gray-500 mr-1">HKD</span>
-                    <input type="number" step="0.0001" v-model="globalHkd" class="w-20 p-1 border rounded text-sm focus:ring-blue-500 font-bold text-blue-700">
+                <div class="flex items-center space-x-2 bg-white p-2 rounded shadow-sm">
+                    <span class="text-sm font-semibold">全局汇率(最近收盘):</span>
+                    <div class="flex items-center">
+                        <span class="text-xs text-gray-500 mr-1">USD</span>
+                        <input type="number" step="0.0001" v-model="globalUsd" class="w-20 p-1 border rounded text-sm focus:ring-blue-500 font-bold text-blue-700">
+                    </div>
+                    <div class="flex items-center">
+                        <span class="text-xs text-gray-500 mr-1">HKD</span>
+                        <input type="number" step="0.0001" v-model="globalHkd" class="w-20 p-1 border rounded text-sm focus:ring-blue-500 font-bold text-blue-700">
+                    </div>
+                    <button @click="updateGlobalFx" class="bg-green-600 text-white px-3 py-1 rounded text-sm font-bold hover:bg-green-700">更新表格</button>
                 </div>
-                <button @click="updateGlobalFx" class="bg-green-600 text-white px-3 py-1 rounded text-sm font-bold hover:bg-green-700">更新表格</button>
             </div>
         </div>
 
@@ -41,6 +70,9 @@
                 </li>
                 <li class="mr-2">
                     <button @click="switchToTrades" :class="currentTab === 'trades' ? 'inline-block p-4 text-blue-600 border-b-2 border-blue-600 rounded-t-lg active bg-gray-100' : 'inline-block p-4 border-b-2 border-transparent rounded-t-lg hover:text-gray-600 hover:border-gray-300'">📒 买卖记录</button>
+                </li>
+                <li class="mr-2">
+                    <button @click="switchToRebalances" :class="currentTab === 'rebalances' ? 'inline-block p-4 text-blue-600 border-b-2 border-blue-600 rounded-t-lg active bg-gray-100' : 'inline-block p-4 border-b-2 border-transparent rounded-t-lg hover:text-gray-600 hover:border-gray-300'">⚖️ 调仓记录</button>
                 </li>
                 <li class="mr-2">
                     <a href="/returns" class="inline-block p-4 border-b-2 border-transparent rounded-t-lg hover:text-gray-600 hover:border-gray-300">💹 当前收益</a>
@@ -150,7 +182,13 @@
             <div class="md:col-span-2 bg-white p-6 rounded-lg shadow">
                 <div class="flex justify-between items-center mb-4 border-b pb-2">
                     <h2 class="text-xl font-semibold">📊 当前层级资产明细</h2>
-                    <div class="text-lg font-bold text-blue-800">总净值: ¥{{ totalCny }}</div>
+                    <div class="flex items-center space-x-4">
+                        <label class="text-sm text-gray-600 flex items-center space-x-2">
+                            <input type="checkbox" v-model="showHiddenAssets" @change="loadData">
+                            <span>显示已归档资产</span>
+                        </label>
+                        <div class="text-lg font-bold text-blue-800">总净值: ¥{{ totalCny }}</div>
+                    </div>
                 </div>
                 
                 <div class="overflow-x-auto">
@@ -171,6 +209,10 @@
                                 <td class="px-3 py-2">
                                     <div class="font-bold">{{ item.asset_code }}</div>
                                     <div class="text-gray-500 text-xs">{{ item.asset_name }}</div>
+                                    <div v-if="item.visibility && item.visibility !== 'VISIBLE'" class="mt-1 text-xs">
+                                        <span class="px-2 py-0.5 rounded bg-gray-200 text-gray-700">{{ item.visibility }}</span>
+                                        <span v-if="item.visibility_reason" class="text-gray-500 ml-1">{{ item.visibility_reason }}</span>
+                                    </div>
                                 </td>
                                 <td class="px-3 py-2">
                                     <span class="px-2 py-1 rounded text-xs text-white" :class="getLayerColor(item.layer)">{{ item.layer }}</span>
@@ -184,7 +226,8 @@
                                 <td class="px-3 py-2 text-right font-bold text-blue-600">{{ Number(item.value_cny).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2}) }}</td>
                                 <td class="px-3 py-2 text-center">
                                     <button @click="editAsset(item)" class="text-blue-500 hover:text-blue-700 mr-2">✏️</button>
-                                    <button @click="deleteAsset(item)" class="text-red-500 hover:text-red-700">❌</button>
+                                    <button v-if="item.visibility !== 'ARCHIVED'" @click="deleteAsset(item)" class="text-red-500 hover:text-red-700 mr-2">❌</button>
+                                    <button v-if="item.visibility === 'ARCHIVED'" @click="restoreAsset(item)" class="text-green-600 hover:text-green-800 text-xs font-bold">恢复</button>
                                 </td>
                             </tr>
                             <tr v-if="assets.length === 0">
@@ -517,10 +560,12 @@
                                     <th class="px-3 py-2">日期</th>
                                     <th class="px-3 py-2">代码</th>
                                     <th class="px-3 py-2">方向</th>
+                                    <th class="px-3 py-2">来源</th>
                                     <th class="px-3 py-2 text-right">数量</th>
                                     <th class="px-3 py-2 text-right">价格</th>
                                     <th class="px-3 py-2 text-right">费用+税</th>
                                     <th class="px-3 py-2">费用来源</th>
+                                    <th class="px-3 py-2">备注</th>
                                     <th class="px-3 py-2 text-right">净额(本币)</th>
                                     <th class="px-3 py-2 text-center">操作</th>
                                 </tr>
@@ -530,6 +575,11 @@
                                     <td class="px-3 py-2">{{ item.date }}</td>
                                     <td class="px-3 py-2">{{ item.asset_code }}</td>
                                     <td class="px-3 py-2" :class="item.side === 'BUY' ? 'text-blue-600 font-bold' : 'text-orange-600 font-bold'">{{ item.side }}</td>
+                                    <td class="px-3 py-2 text-xs">
+                                        <span class="px-2 py-1 rounded" :class="item.source_type === 'rebalance_execution' ? 'bg-purple-100 text-purple-700' : 'bg-gray-100 text-gray-600'">
+                                            {{ item.source_type || 'manual_trade' }}
+                                        </span>
+                                    </td>
                                     <td class="px-3 py-2 text-right">{{ Number(item.quantity).toLocaleString(undefined, {maximumFractionDigits: 4}) }}</td>
                                     <td class="px-3 py-2 text-right">{{ Number(item.price).toFixed(4) }}</td>
                                     <td class="px-3 py-2 text-right">{{ (Number(item.fee || 0) + Number(item.tax || 0)).toFixed(4) }}</td>
@@ -538,16 +588,301 @@
                                             {{ item.fee_source || 'none' }}
                                         </span>
                                     </td>
+                                    <td class="px-3 py-2 text-xs text-gray-600 max-w-xs">{{ item.notes || '-' }}</td>
                                     <td class="px-3 py-2 text-right">{{ Number(item.net_local).toFixed(4) }} {{ item.currency }}</td>
                                     <td class="px-3 py-2 text-center">
                                         <button @click="deleteTrade(item)" class="text-red-500 hover:text-red-700">❌</button>
                                     </td>
                                 </tr>
                                 <tr v-if="trades.length === 0">
-                                    <td colspan="9" class="text-center py-4 text-gray-500">暂无交易流水。</td>
+                                    <td colspan="11" class="text-center py-4 text-gray-500">暂无交易流水。</td>
                                 </tr>
                             </tbody>
                         </table>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <div v-show="currentTab === 'rebalances'" class="grid grid-cols-1 md:grid-cols-3 gap-6">
+            <div class="md:col-span-1 bg-white p-6 rounded-lg shadow space-y-4">
+                <div class="border-b pb-2">
+                    <h2 class="text-xl font-semibold">⚖️ 调仓计划</h2>
+                    <p class="text-sm text-gray-500 mt-1">先预览，再保存计划；执行后会生成真实交易流水。</p>
+                </div>
+                <div>
+                    <label class="block text-sm font-medium">组合</label>
+                    <select v-model="rebalanceForm.group_id" class="mt-1 block w-full p-2 border rounded">
+                        <option value="">请选择组合</option>
+                        <option v-for="group in portfolioGroups" :key="group.id" :value="group.id">{{ group.name }}</option>
+                    </select>
+                </div>
+                <div class="border rounded bg-slate-50 p-4 space-y-3">
+                    <div class="flex items-center justify-between">
+                        <div>
+                            <div class="font-semibold text-gray-800">组合配置</div>
+                            <div class="text-xs text-gray-500">最简单的方式维护调仓组合与目标权重。</div>
+                        </div>
+                        <div class="flex gap-2">
+                            <button @click="addPortfolioGroup" class="bg-white border border-gray-300 text-gray-700 px-2 py-1 rounded text-xs font-bold hover:bg-gray-100">新增</button>
+                            <button @click="savePortfolioGroups" class="bg-green-600 text-white px-2 py-1 rounded text-xs font-bold hover:bg-green-700">保存</button>
+                            <button v-if="selectedGroup" @click="removePortfolioGroup" class="bg-red-50 border border-red-200 text-red-600 px-2 py-1 rounded text-xs font-bold hover:bg-red-100">删除</button>
+                        </div>
+                    </div>
+                    <div v-if="selectedGroup" class="space-y-3">
+                        <div>
+                            <label class="block text-xs text-gray-500 mb-1">组合名称</label>
+                            <input type="text" v-model="selectedGroup.name" class="w-full p-2 border rounded" placeholder="如 中概进攻组 / 红利现金对冲组">
+                        </div>
+                        <div>
+                            <label class="block text-xs text-gray-500 mb-1">添加标的</label>
+                            <select @change="addGroupMember($event.target.value); $event.target.value = ''" class="w-full p-2 border rounded bg-white">
+                                <option value="">选择资产加入组合...</option>
+                                <option v-for="item in availableGroupAssets" :key="item.asset_code" :value="item.asset_code">{{ item.asset_code }} - {{ item.asset_name }}</option>
+                            </select>
+                        </div>
+                        <div class="grid grid-cols-2 gap-3 text-xs">
+                            <div class="bg-white border rounded p-2">
+                                <div class="text-gray-500">组合当前市值</div>
+                                <div class="font-bold text-blue-700">{{ formatCny(selectedGroupTotal) }}</div>
+                            </div>
+                            <div class="bg-white border rounded p-2">
+                                <div class="text-gray-500">目标权重合计</div>
+                                <div class="font-bold" :class="Math.abs(groupTargetPctTotal - 100) < 0.001 ? 'text-green-600' : 'text-orange-600'">{{ groupTargetPctTotal.toFixed(2) }}%</div>
+                            </div>
+                        </div>
+                        <div class="max-h-64 overflow-auto bg-white border rounded">
+                            <table class="min-w-full text-xs text-left">
+                                <thead class="bg-gray-100 text-gray-600 uppercase">
+                                    <tr>
+                                        <th class="px-2 py-2">标的</th>
+                                        <th class="px-2 py-2 text-right">当前价格</th>
+                                        <th class="px-2 py-2 text-right">当前股数</th>
+                                        <th class="px-2 py-2 text-right">当前占比</th>
+                                        <th class="px-2 py-2 text-right">目标占比</th>
+                                        <th class="px-2 py-2 text-center">操作</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    <tr v-for="member in selectedGroupRows" :key="member.asset_code" class="border-t">
+                                        <td class="px-2 py-2">
+                                            <div class="font-semibold">{{ member.asset_code }}</div>
+                                            <div class="text-gray-500">{{ member.asset_name || '未命名资产' }}</div>
+                                        </td>
+                                        <td class="px-2 py-2 text-right">
+                                            <input type="number" step="0.0001" min="0" :value="member.current_price" @input="setRebalanceOverride(member.asset_code, 'current_price', $event.target.value)" class="w-24 p-1 border rounded text-right font-bold">
+                                            <div class="text-[11px] text-gray-500 mt-1">{{ member.currency }}</div>
+                                        </td>
+                                        <td class="px-2 py-2 text-right">
+                                            <input type="number" step="0.0001" min="0" :value="member.current_quantity" @input="setRebalanceOverride(member.asset_code, 'current_quantity', $event.target.value)" class="w-24 p-1 border rounded text-right font-bold">
+                                        </td>
+                                        <td class="px-2 py-2 text-right">{{ member.current_pct.toFixed(2) }}%</td>
+                                        <td class="px-2 py-2 text-right">
+                                            <input type="number" step="0.01" min="0" :value="member.target_pct" @input="updateRebalanceTargetPct(member.asset_code, $event.target.value)" class="w-20 p-1 border rounded text-right font-bold">
+                                        </td>
+                                        <td class="px-2 py-2 text-center">
+                                            <button @click="removeGroupMember(member.asset_code)" class="text-red-500 hover:text-red-700">移除</button>
+                                        </td>
+                                    </tr>
+                                    <tr v-if="selectedGroupRows.length === 0">
+                                        <td colspan="6" class="px-2 py-4 text-center text-gray-500">当前组合还没有成员。</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        <div v-if="rebalanceTargetOverflow" class="text-sm text-red-600 font-semibold">目标占比合计已超过 100%，请先调整后再确认调仓计划。</div>
+                    </div>
+                </div>
+                <div class="grid grid-cols-2 gap-3">
+                    <div>
+                        <label class="block text-sm font-medium">调仓日期</label>
+                        <input type="date" v-model="rebalanceForm.rebalance_date" class="mt-1 block w-full p-2 border rounded">
+                    </div>
+                    <div>
+                        <label class="block text-sm font-medium">现金调整(CNY)</label>
+                        <input type="number" step="0.01" v-model.number="rebalanceForm.cash_delta" class="mt-1 block w-full p-2 border rounded">
+                    </div>
+                </div>
+                <div>
+                    <label class="block text-sm font-medium">原因 <span class="text-xs text-gray-500">(非必填)</span></label>
+                    <input type="text" v-model="rebalanceForm.reason" class="mt-1 block w-full p-2 border rounded" placeholder="如 再平衡 / 降风险 / 加仓看好标的">
+                </div>
+                <div>
+                    <label class="block text-sm font-medium">备注 <span class="text-xs text-gray-500">(非必填)</span></label>
+                    <textarea v-model="rebalanceForm.note" rows="3" class="mt-1 block w-full p-2 border rounded" placeholder="记录本次调仓背景、限制条件、执行说明"></textarea>
+                </div>
+                <div class="flex space-x-3">
+                    <button @click="previewRebalance" class="flex-1 bg-blue-600 text-white p-2 rounded hover:bg-blue-700 font-bold">预览</button>
+                </div>
+                <div v-if="rebalanceMessage" :class="rebalanceIsError ? 'text-red-600' : 'text-green-600'" class="text-sm font-semibold">{{ rebalanceMessage }}</div>
+
+                <div v-if="rebalancePreviewView" class="bg-gray-50 border rounded p-4 text-sm space-y-2">
+                    <div class="font-bold text-gray-800">预览摘要</div>
+                    <div>组合：{{ rebalancePreviewView.group_name }}</div>
+                    <div>当前总规模(本币)：{{ formatAmount(rebalancePreviewView.total_value) }}</div>
+                    <div>目标总规模(本币)：{{ formatAmount(rebalancePreviewView.target_total_value) }}</div>
+                    <div>现金调整(本币)：{{ signedAmount(rebalancePreviewView.cash_delta) }}</div>
+                    <div>目标权重合计：{{ (Number(rebalancePreviewView.target_weight_total || 0) * 100).toFixed(2) }}%</div>
+                </div>
+            </div>
+
+            <div class="md:col-span-2 space-y-6">
+                <div class="bg-white p-6 rounded-lg shadow">
+                    <div class="flex justify-between items-center mb-3 border-b pb-2">
+                        <h2 class="text-xl font-semibold">🧮 调仓预览明细</h2>
+                        <div class="flex gap-2">
+                            <button v-if="rebalancePreviewView" @click="clearRebalancePreview" class="bg-gray-100 border border-gray-300 text-gray-700 px-3 py-1 rounded text-sm font-bold hover:bg-gray-200">撤销预览</button>
+                            <button @click="saveRebalance" class="bg-green-600 text-white px-3 py-1 rounded text-sm font-bold hover:bg-green-700" :disabled="!rebalancePreview">保存计划</button>
+                        </div>
+                    </div>
+                    <div v-if="!rebalancePreviewView" class="text-gray-500 text-sm">先在左侧选择组合并点击“预览”。</div>
+                    <div v-else class="overflow-x-auto">
+                        <table class="min-w-full text-sm text-left">
+                            <thead class="text-xs text-gray-700 uppercase bg-gray-100">
+                                <tr>
+                                    <th class="px-3 py-2">资产</th>
+                                    <th class="px-3 py-2 text-right">当前价格</th>
+                                    <th class="px-3 py-2 text-right">当前持仓</th>
+                                    <th class="px-3 py-2 text-right">当前权重</th>
+                                    <th class="px-3 py-2 text-right">目标权重</th>
+                                    <th class="px-3 py-2 text-right">目标规模(本币)</th>
+                                    <th class="px-3 py-2 text-right">差额(本币)</th>
+                                    <th class="px-3 py-2 text-right">建议数量</th>
+                                    <th class="px-3 py-2">动作</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <tr v-for="item in rebalancePreviewView.orders" :key="item.asset_code" class="border-b hover:bg-gray-50">
+                                    <td class="px-3 py-2">
+                                        <div class="font-bold">{{ item.asset_code }}</div>
+                                        <div class="text-xs text-gray-500">{{ item.asset_name }}</div>
+                                    </td>
+                                    <td class="px-3 py-2 text-right">
+                                        <input type="number" step="0.0001" min="0" :value="item.current_price" @input="setRebalanceOverride(item.asset_code, 'current_price', $event.target.value)" class="w-24 p-1 border rounded text-right font-bold">
+                                        <div class="text-[11px] text-gray-500 mt-1">{{ item.currency }}</div>
+                                    </td>
+                                    <td class="px-3 py-2 text-right">
+                                        <input type="number" step="0.0001" min="0" :value="item.current_quantity" @input="setRebalanceOverride(item.asset_code, 'current_quantity', $event.target.value)" class="w-24 p-1 border rounded text-right font-bold">
+                                    </td>
+                                    <td class="px-3 py-2 text-right">{{ formatPct(item.current_weight) }}</td>
+                                    <td class="px-3 py-2 text-right">
+                                        <input type="number" step="0.01" min="0" :value="item.target_weight_pct" @input="updateRebalanceTargetPct(item.asset_code, $event.target.value)" class="w-24 p-1 border rounded text-right font-bold">
+                                    </td>
+                                    <td class="px-3 py-2 text-right">{{ formatAmount(item.target_value) }}</td>
+                                    <td class="px-3 py-2 text-right" :class="Number(item.delta_value) >= 0 ? 'text-green-600 font-bold' : 'text-red-600 font-bold'">{{ signedAmount(item.delta_value) }}</td>
+                                    <td class="px-3 py-2 text-right">{{ Number(item.suggested_quantity).toLocaleString(undefined, {maximumFractionDigits: 4}) }}</td>
+                                    <td class="px-3 py-2">
+                                        <span class="px-2 py-1 rounded text-xs" :class="item.side === 'BUY' ? 'bg-blue-100 text-blue-700' : item.side === 'SELL' ? 'bg-orange-100 text-orange-700' : 'bg-gray-100 text-gray-600'">{{ item.side }}</span>
+                                    </td>
+                                </tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+
+                <div class="bg-white p-6 rounded-lg shadow">
+                    <div class="flex justify-between items-center mb-3 border-b pb-2">
+                        <h2 class="text-xl font-semibold">🗂️ 已保存调仓</h2>
+                        <div class="text-sm text-gray-500">点击任一计划查看详情并执行</div>
+                    </div>
+                    <div class="overflow-x-auto">
+                        <table class="min-w-full text-sm text-left">
+                            <thead class="text-xs text-gray-700 uppercase bg-gray-100">
+                                <tr>
+                                    <th class="px-3 py-2">日期</th>
+                                    <th class="px-3 py-2">组合</th>
+                                    <th class="px-3 py-2">状态</th>
+                                    <th class="px-3 py-2 text-right">总规模(本币)</th>
+                                    <th class="px-3 py-2">备注</th>
+                                    <th class="px-3 py-2 text-center">操作</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <tr v-for="item in rebalances" :key="item.rebalance_id" class="border-b hover:bg-gray-50">
+                                    <td class="px-3 py-2">{{ item.rebalance_date }}</td>
+                                    <td class="px-3 py-2">{{ item.group_name }}</td>
+                                    <td class="px-3 py-2">
+                                        <span class="px-2 py-1 rounded text-xs" :class="item.status === 'EXECUTED' ? 'bg-green-100 text-green-700' : item.status === 'CANCELLED' ? 'bg-gray-100 text-gray-600' : 'bg-yellow-100 text-yellow-700'">{{ item.status }}</span>
+                                    </td>
+                                    <td class="px-3 py-2 text-right">{{ formatAmount(item.total_value) }}</td>
+                                    <td class="px-3 py-2 text-xs text-gray-600 max-w-xs">{{ item.note || '-' }}</td>
+                                    <td class="px-3 py-2 text-center">
+                                        <div class="flex items-center justify-center gap-3">
+                                            <button @click="selectRebalance(item.rebalance_id)" class="text-blue-600 hover:text-blue-800 font-bold text-xs">查看</button>
+                                            <button @click="undoRebalance(item)" class="text-red-600 hover:text-red-800 font-bold text-xs">撤销</button>
+                                        </div>
+                                    </td>
+                                </tr>
+                                <tr v-if="rebalances.length === 0">
+                                    <td colspan="6" class="text-center py-4 text-gray-500">暂无调仓计划。</td>
+                                </tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+
+                <div v-if="rebalanceDetail" class="bg-white p-6 rounded-lg shadow">
+                    <div class="flex justify-between items-center mb-3 border-b pb-2">
+                        <div>
+                            <h2 class="text-xl font-semibold">🔎 调仓详情</h2>
+                            <div class="text-sm text-gray-500 mt-1">{{ rebalanceDetail.group_name }} / {{ rebalanceDetail.rebalance_date }}</div>
+                        </div>
+                        <div class="flex gap-2">
+                            <button v-if="rebalanceDetail.status !== 'EXECUTED'" @click="executeRebalance(rebalanceDetail)" class="bg-purple-600 text-white px-4 py-2 rounded hover:bg-purple-700 font-bold">执行调仓</button>
+                            <button @click="undoRebalance(rebalanceDetail)" class="bg-red-600 text-white px-4 py-2 rounded hover:bg-red-700 font-bold">撤销</button>
+                        </div>
+                    </div>
+                    <div class="grid grid-cols-1 md:grid-cols-4 gap-3 mb-4 text-sm">
+                        <div class="bg-gray-50 p-3 rounded border">
+                            <div class="text-xs text-gray-500">状态</div>
+                            <div class="font-bold">{{ rebalanceDetail.status }}</div>
+                        </div>
+                        <div class="bg-gray-50 p-3 rounded border">
+                            <div class="text-xs text-gray-500">总规模(本币)</div>
+                            <div class="font-bold text-blue-700">{{ formatAmount(rebalanceDetail.total_value) }}</div>
+                        </div>
+                        <div class="bg-gray-50 p-3 rounded border">
+                            <div class="text-xs text-gray-500">现金调整(本币)</div>
+                            <div class="font-bold">{{ signedAmount(rebalanceDetail.cash_delta) }}</div>
+                        </div>
+                    </div>
+                    <div class="overflow-x-auto">
+                        <table class="min-w-full text-sm text-left">
+                            <thead class="text-xs text-gray-700 uppercase bg-gray-100">
+                                <tr>
+                                    <th class="px-3 py-2">资产</th>
+                                    <th class="px-3 py-2">动作</th>
+                                    <th class="px-3 py-2 text-right">当前价格</th>
+                                    <th class="px-3 py-2 text-right">建议数量</th>
+                                    <th class="px-3 py-2 text-right">执行数量</th>
+                                    <th class="px-3 py-2 text-right">执行价格</th>
+                                    <th class="px-3 py-2">状态</th>
+                                    <th class="px-3 py-2">交易UID</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <tr v-for="item in rebalanceDetail.orders || []" :key="item.order_id" class="border-b hover:bg-gray-50">
+                                    <td class="px-3 py-2">{{ item.asset_code }} <span class="text-xs text-gray-500">{{ item.asset_name }}</span></td>
+                                    <td class="px-3 py-2">{{ item.side }}</td>
+                                    <td class="px-3 py-2 text-right">{{ Number(item.current_price || 0).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 4}) }}</td>
+                                    <td class="px-3 py-2 text-right">{{ Number(item.suggested_quantity || 0).toLocaleString(undefined, {maximumFractionDigits: 4}) }}</td>
+                                    <td class="px-3 py-2 text-right">{{ item.executed_quantity ? Number(item.executed_quantity).toLocaleString(undefined, {maximumFractionDigits: 4}) : '-' }}</td>
+                                    <td class="px-3 py-2 text-right">{{ item.executed_price ? Number(item.executed_price).toFixed(4) : '-' }}</td>
+                                    <td class="px-3 py-2">{{ item.status }}</td>
+                                    <td class="px-3 py-2 text-xs text-gray-500">{{ item.trade_uid || '-' }}</td>
+                                </tr>
+                            </tbody>
+                        </table>
+                    </div>
+                    <div v-if="rebalanceDetail.reason || rebalanceDetail.note" class="space-y-3 mt-4 text-sm">
+                        <div v-if="rebalanceDetail.reason" class="bg-amber-50 border border-amber-200 rounded p-4">
+                            <div class="text-xs text-amber-700 uppercase tracking-wide">调仓原因</div>
+                            <div class="font-semibold text-amber-900 whitespace-pre-wrap mt-2">{{ rebalanceDetail.reason }}</div>
+                        </div>
+                        <div v-if="rebalanceDetail.note" class="bg-sky-50 border border-sky-200 rounded p-4">
+                            <div class="text-xs text-sky-700 uppercase tracking-wide">备注</div>
+                            <div class="font-semibold text-sky-900 whitespace-pre-wrap mt-2">{{ rebalanceDetail.note }}</div>
+                        </div>
                     </div>
                 </div>
             </div>
@@ -665,8 +1000,12 @@
                 currentTab: 'editor',
                 historyData: [],
                 assets: [],
+                showHiddenAssets: false,
                 message: '',
                 isError: false,
+                runtimeMode: 'live',
+                runtimeInfo: null,
+                runtimeLoading: false,
                 globalUsd: 7.23,
                 globalHkd: 0.92,
                 form: {
@@ -695,6 +1034,20 @@
                 tradeMessage: '',
                 tradeIsError: false,
                 tradeHistory: {undo_count: 0, redo_count: 0, latest_undo: null, latest_redo: null},
+                portfolioGroups: [],
+                rebalances: [],
+                rebalancePreview: null,
+                rebalanceDetail: null,
+                rebalanceMessage: '',
+                rebalanceIsError: false,
+                rebalanceOverrides: {},
+                rebalanceForm: {
+                    group_id: '',
+                    rebalance_date: new Date().toISOString().split('T')[0],
+                    cash_delta: 0,
+                    reason: '',
+                    note: ''
+                },
                 performanceRows: [],
                 performanceFreq: 'daily',
                 performanceStart: '',
@@ -819,6 +1172,51 @@
                 latestPerformance() {
                     if (!this.performanceRows || this.performanceRows.length === 0) return {holdings: []};
                     return this.performanceRows[this.performanceRows.length - 1];
+                },
+                selectedGroup() {
+                    return this.portfolioGroups.find(group => group.id === this.rebalanceForm.group_id) || this.portfolioGroups[0] || null;
+                },
+                selectedGroupTotal() {
+                    return this.selectedGroupRows.reduce((sum, member) => sum + Number(member.current_value_local || 0), 0);
+                },
+                groupTargetPctTotal() {
+                    return this.selectedGroupRows.reduce((sum, member) => sum + Number(member.target_pct || 0), 0);
+                },
+                selectedGroupRows() {
+                    if (!this.selectedGroup) return [];
+                    const rows = this.selectedGroup.members.map(member => {
+                        const code = String(member.asset_code || '').toUpperCase();
+                        const asset = this.tradeSelectableAssets.find(item => String(item.asset_code || '').toUpperCase() === code) || {};
+                        const currentQuantity = this.readRebalanceOverride(code, 'current_quantity', asset.position_qty ?? asset.quantity ?? 0);
+                        const currentPrice = this.readRebalanceOverride(code, 'current_price', asset.current_price ?? asset.price ?? 0);
+                        const currentValue = currentQuantity * currentPrice;
+                        return {
+                            asset_code: code,
+                            asset_name: asset.asset_name || '',
+                            currency: String(asset.currency || 'CNY').toUpperCase(),
+                            current_quantity: currentQuantity,
+                            current_price: currentPrice,
+                            current_value_local: currentValue,
+                            target_pct: Number(member.target_pct || 0),
+                            config: member,
+                        };
+                    });
+                    const total = rows.reduce((sum, row) => sum + Number(row.current_value_local || 0), 0);
+                    return rows.map(row => ({
+                        ...row,
+                        current_pct: total > 0 ? (Number(row.current_value_local || 0) / total) * 100 : 0,
+                    }));
+                },
+                rebalanceTargetOverflow() {
+                    return this.groupTargetPctTotal > 100.000001;
+                },
+                rebalancePreviewView() {
+                    return this.buildEditableRebalancePreview(this.rebalancePreview);
+                },
+                availableGroupAssets() {
+                    if (!this.selectedGroup) return this.tradeSelectableAssets;
+                    const selectedCodes = new Set(this.selectedGroup.members.map(member => String(member.asset_code || '').toUpperCase()));
+                    return this.tradeSelectableAssets.filter(item => !selectedCodes.has(String(item.asset_code || '').toUpperCase()));
                 }
             },
             mounted() {
@@ -826,10 +1224,69 @@
                 let savedYears = localStorage.getItem('goalYears');
                 if (savedGoal) this.goalTargetWan = Number(savedGoal);
                 if (savedYears) this.goalYears = Number(savedYears);
+                this.loadRuntimeMode();
                 this.loadData();
+                this.loadPortfolioGroups();
+                this.loadRebalances();
                 this.loadProviderFx();
             },
             methods: {
+                formatPct(value) {
+                    return `${(Number(value || 0) * 100).toFixed(2)}%`;
+                },
+                async loadRuntimeMode() {
+                    try {
+                        const res = await fetch('/api/runtime-mode');
+                        const result = await res.json();
+                        if (res.ok && result.data) {
+                            this.runtimeMode = result.data.mode || 'live';
+                            this.runtimeInfo = result.data;
+                        }
+                    } catch (e) {
+                        console.error('Failed to load runtime mode', e);
+                    }
+                },
+                async setRuntimeMode(mode, resetDebug = false) {
+                    const normalizedMode = String(mode || 'live').toLowerCase();
+                    const message = normalizedMode === 'debug'
+                        ? (resetDebug ? '确定要重置 debug 数据副本吗？会用当前正式数据重新覆盖 debug 数据。' : '切换到 debug 模式后，后续操作都只会写入 debug 数据源。是否继续？')
+                        : '确定要切回正式数据源吗？后续操作会直接影响真实数据。';
+                    if (!confirm(message)) return;
+                    this.runtimeLoading = true;
+                    try {
+                        const res = await fetch('/api/runtime-mode', {
+                            method: 'POST',
+                            headers: {'Content-Type': 'application/json'},
+                            body: JSON.stringify({mode: normalizedMode, clone_live: true, reset_debug: resetDebug})
+                        });
+                        const result = await res.json();
+                        if (!res.ok) {
+                            throw new Error(result.detail || '模式切换失败');
+                        }
+                        this.runtimeMode = result.data.mode || normalizedMode;
+                        this.runtimeInfo = result.data;
+                        this.message = this.runtimeMode === 'debug' ? '已切换到 debug 数据源' : '已切回正式数据源';
+                        this.isError = false;
+                        await Promise.all([
+                            this.loadData(),
+                            this.loadTradeData(),
+                            this.loadPortfolioGroups(),
+                            this.loadRebalances(),
+                            this.loadProviderFx(),
+                        ]);
+                        if (this.rebalanceDetail && this.rebalanceDetail.rebalance_id) {
+                            await this.selectRebalance(this.rebalanceDetail.rebalance_id).catch(() => {});
+                        }
+                        if (this.currentTab === 'performance') {
+                            await this.loadPerformanceData();
+                        }
+                    } catch (e) {
+                        this.message = e.message || '模式切换失败';
+                        this.isError = true;
+                    } finally {
+                        this.runtimeLoading = false;
+                    }
+                },
                 async loadProviderFx() {
                     try {
                         const res = await fetch('/api/fx/latest');
@@ -865,7 +1322,9 @@
                 },
                 async loadData() {
                     try {
-                        const res = await fetch('/api/assets');
+                        const params = new URLSearchParams();
+                        if (this.showHiddenAssets) params.set('include_hidden', 'true');
+                        const res = await fetch('/api/assets' + (params.toString() ? `?${params.toString()}` : ''));
                         let fetchedAssets = await res.json();
                         
                         // Preserve previous target_price if available
@@ -890,6 +1349,74 @@
                         }
                     } catch (e) {
                         console.error('Failed to load assets', e);
+                    }
+                },
+                async loadPortfolioGroups() {
+                    try {
+                        const res = await fetch('/api/portfolio-groups');
+                        const groups = await res.json();
+                        this.portfolioGroups = Array.isArray(groups) ? groups : [];
+                        if (this.portfolioGroups.length && !this.portfolioGroups.some(group => group.id === this.rebalanceForm.group_id)) {
+                            this.rebalanceForm.group_id = this.portfolioGroups[0].id;
+                        }
+                    } catch (e) {
+                        console.error('Failed to load portfolio groups', e);
+                        this.portfolioGroups = [];
+                    }
+                },
+                addPortfolioGroup() {
+                    const newId = 'group-' + Date.now();
+                    this.portfolioGroups.push({id: newId, name: '新组合', members: []});
+                    this.rebalanceForm.group_id = newId;
+                },
+                removePortfolioGroup() {
+                    if (!this.selectedGroup) return;
+                    if (!confirm(`确定要删除组合 ${this.selectedGroup.name || this.selectedGroup.id} 吗？`)) return;
+                    const removingId = this.selectedGroup.id;
+                    this.portfolioGroups = this.portfolioGroups.filter(group => group.id !== removingId);
+                    this.rebalanceForm.group_id = this.portfolioGroups.length ? this.portfolioGroups[0].id : '';
+                },
+                addGroupMember(assetCode) {
+                    if (!this.selectedGroup || !assetCode) return;
+                    const code = String(assetCode || '').trim().toUpperCase();
+                    if (!code) return;
+                    if (this.selectedGroup.members.some(member => String(member.asset_code || '').toUpperCase() === code)) return;
+                    this.selectedGroup.members.push({asset_code: code, target_pct: 0});
+                },
+                removeGroupMember(assetCode) {
+                    if (!this.selectedGroup) return;
+                    const code = String(assetCode || '').trim().toUpperCase();
+                    this.selectedGroup.members = this.selectedGroup.members.filter(member => String(member.asset_code || '').toUpperCase() !== code);
+                },
+                async savePortfolioGroups() {
+                    try {
+                        const res = await fetch('/api/portfolio-groups', {
+                            method: 'POST',
+                            headers: {'Content-Type': 'application/json'},
+                            body: JSON.stringify(this.portfolioGroups)
+                        });
+                        const result = await res.json();
+                        if (!res.ok) {
+                            throw new Error(result.detail || '保存组合失败');
+                        }
+                        this.portfolioGroups = result.data || [];
+                        if (this.portfolioGroups.length && !this.portfolioGroups.some(group => group.id === this.rebalanceForm.group_id)) {
+                            this.rebalanceForm.group_id = this.portfolioGroups[0].id;
+                        }
+                        this.rebalanceMessage = '组合配置已保存';
+                        this.rebalanceIsError = false;
+                    } catch (e) {
+                        this.rebalanceMessage = e.message || '保存组合失败';
+                        this.rebalanceIsError = true;
+                    }
+                },
+                async loadRebalances() {
+                    try {
+                        const res = await fetch('/api/rebalances');
+                        this.rebalances = res.ok ? await res.json() : [];
+                    } catch (e) {
+                        console.error('Failed to load rebalances', e);
+                        this.rebalances = [];
                     }
                 },
                 async updateGlobalFx() {
@@ -1002,17 +1529,42 @@
                     window.scrollTo({ top: 0, behavior: 'smooth' });
                 },
                 async deleteAsset(item) {
-                    if (!confirm(`确定要删除 ${item.asset_code} 吗？`)) return;
+                    const prompt = item.visibility === 'ARCHIVED'
+                        ? `确定要彻底删除 ${item.asset_code} 吗？`
+                        : `确定要删除 ${item.asset_code} 吗？若该股票已清仓且有历史交易，会自动归档隐藏。`;
+                    if (!confirm(prompt)) return;
                     try {
                         const res = await fetch(`/api/assets/${encodeURIComponent(item.uid)}`, {
                             method: 'DELETE'
                         });
+                        const result = await res.json().catch(() => ({}));
                         if (res.ok) {
+                            if (result.message) alert(result.message);
                             this.loadData();
+                            this.loadTradeData();
                         } else {
-                            alert('删除失败');
+                            alert(result.detail || '删除失败');
                         }
                     } catch(e) {
+                        alert('网络错误');
+                    }
+                },
+                async restoreAsset(item) {
+                    try {
+                        const res = await fetch(`/api/assets/${encodeURIComponent(item.asset_code)}/visibility`, {
+                            method: 'POST',
+                            headers: {'Content-Type': 'application/json'},
+                            body: JSON.stringify({visibility: 'VISIBLE', reason: 'restored from UI'})
+                        });
+                        const result = await res.json();
+                        if (res.ok) {
+                            this.message = `${item.asset_code} 已恢复显示`;
+                            this.isError = false;
+                            this.loadData();
+                        } else {
+                            alert(result.detail || '恢复失败');
+                        }
+                    } catch (e) {
                         alert('网络错误');
                     }
                 },
@@ -1030,6 +1582,10 @@
                     this.currentTab = 'trades';
                     this.loadTradeData();
                 },
+                async switchToRebalances() {
+                    this.currentTab = 'rebalances';
+                    await Promise.all([this.loadPortfolioGroups(), this.loadRebalances()]);
+                },
                 async switchToPerformance() {
                     this.currentTab = 'performance';
                     if (this.performanceRows.length === 0) {
@@ -1044,6 +1600,239 @@
                 signedCny(value) {
                     const numberValue = Number(value || 0);
                     return (numberValue >= 0 ? '+' : '') + this.formatCny(numberValue);
+                },
+                formatAmount(value) {
+                    return Number(value || 0).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2});
+                },
+                signedAmount(value) {
+                    const numberValue = Number(value || 0);
+                    return (numberValue >= 0 ? '+' : '') + this.formatAmount(numberValue);
+                },
+                normalizeRebalanceNumber(value) {
+                    if (value === '' || value === null || value === undefined) return null;
+                    const normalized = Number(value);
+                    return Number.isFinite(normalized) ? normalized : null;
+                },
+                readRebalanceOverride(assetCode, field, fallback = 0) {
+                    const code = String(assetCode || '').trim().toUpperCase();
+                    const override = this.rebalanceOverrides[code] || {};
+                    const candidate = override[field];
+                    if (candidate === '' || candidate === null || candidate === undefined) {
+                        return Number(fallback || 0);
+                    }
+                    const normalized = Number(candidate);
+                    return Number.isFinite(normalized) ? normalized : Number(fallback || 0);
+                },
+                setRebalanceOverride(assetCode, field, value) {
+                    const code = String(assetCode || '').trim().toUpperCase();
+                    if (!code) return;
+                    this.rebalanceOverrides = {
+                        ...this.rebalanceOverrides,
+                        [code]: {
+                            ...(this.rebalanceOverrides[code] || {}),
+                            [field]: this.normalizeRebalanceNumber(value),
+                        },
+                    };
+                },
+                updateRebalanceTargetPct(assetCode, value) {
+                    if (!this.selectedGroup) return;
+                    const code = String(assetCode || '').trim().toUpperCase();
+                    const member = this.selectedGroup.members.find(item => String(item.asset_code || '').toUpperCase() === code);
+                    if (!member) return;
+                    member.target_pct = this.normalizeRebalanceNumber(value) ?? 0;
+                },
+                buildRebalancePayload() {
+                    return {
+                        ...this.rebalanceForm,
+                        reason: String(this.rebalanceForm.reason || '').trim(),
+                        note: String(this.rebalanceForm.note || '').trim(),
+                        order_overrides: this.selectedGroupRows.map(item => ({
+                            asset_code: item.asset_code,
+                            current_price: Number(item.current_price || 0),
+                            current_quantity: Number(item.current_quantity || 0),
+                            target_weight: Number(item.target_pct || 0),
+                        })),
+                    };
+                },
+                buildEditableRebalancePreview(preview) {
+                    if (!preview) return null;
+                    const groupRowMap = {};
+                    this.selectedGroupRows.forEach(item => {
+                        groupRowMap[item.asset_code] = item;
+                    });
+                    const baseOrders = (preview.orders || []).map(order => {
+                        const code = String(order.asset_code || '').toUpperCase();
+                        const row = groupRowMap[code] || {};
+                        return {
+                            ...order,
+                            asset_code: code,
+                            asset_name: row.asset_name || order.asset_name,
+                            currency: row.currency || order.currency || 'CNY',
+                            current_price: Number(row.current_price ?? order.current_price ?? 0),
+                            current_quantity: Number(row.current_quantity ?? order.current_quantity ?? 0),
+                            target_weight_pct: Number(row.target_pct ?? (Number(order.target_weight || 0) * 100)),
+                        };
+                    });
+                    const totalValue = baseOrders.reduce((sum, item) => sum + Number(item.current_price || 0) * Number(item.current_quantity || 0), 0);
+                    const targetTotalValue = Math.max(totalValue + Number(preview.cash_delta || 0), 0);
+                    const orders = baseOrders.map(item => {
+                        const currentValue = Number(item.current_price || 0) * Number(item.current_quantity || 0);
+                        const targetWeight = Number(item.target_weight_pct || 0) / 100;
+                        const targetValue = targetTotalValue * targetWeight;
+                        const deltaValue = targetValue - currentValue;
+                        const suggestedQuantity = Number(item.current_price || 0) > 0 ? Math.abs(deltaValue) / Number(item.current_price || 0) : 0;
+                        let side = 'HOLD';
+                        if (deltaValue > 0.01 && suggestedQuantity > 0) side = 'BUY';
+                        if (deltaValue < -0.01 && suggestedQuantity > 0) side = 'SELL';
+                        return {
+                            ...item,
+                            current_value: Number(currentValue.toFixed(2)),
+                            current_weight: totalValue > 0 ? Number((currentValue / totalValue).toFixed(6)) : 0,
+                            target_weight: Number(targetWeight.toFixed(6)),
+                            target_value: Number(targetValue.toFixed(2)),
+                            delta_value: Number(deltaValue.toFixed(2)),
+                            suggested_quantity: Number(suggestedQuantity.toFixed(8)),
+                            side,
+                        };
+                    });
+                    return {
+                        ...preview,
+                        total_value: Number(totalValue.toFixed(2)),
+                        target_total_value: Number(targetTotalValue.toFixed(2)),
+                        target_weight_total: Number((this.groupTargetPctTotal / 100).toFixed(6)),
+                        orders,
+                    };
+                },
+                clearRebalancePreview() {
+                    this.rebalancePreview = null;
+                    this.rebalanceMessage = '已撤销当前预览';
+                    this.rebalanceIsError = false;
+                },
+                async previewRebalance() {
+                    this.rebalanceMessage = '';
+                    this.rebalanceIsError = false;
+                    this.rebalancePreview = null;
+                    if (!this.rebalanceForm.group_id) {
+                        this.rebalanceMessage = '请先选择组合';
+                        this.rebalanceIsError = true;
+                        return;
+                    }
+                    try {
+                        const res = await fetch('/api/rebalances/preview', {
+                            method: 'POST',
+                            headers: {'Content-Type': 'application/json'},
+                            body: JSON.stringify(this.buildRebalancePayload())
+                        });
+                        const result = await res.json();
+                        if (res.ok) {
+                            this.rebalancePreview = result.data;
+                            this.rebalanceMessage = '调仓预览已生成';
+                        } else {
+                            this.rebalanceMessage = result.detail || '调仓预览失败';
+                            this.rebalanceIsError = true;
+                        }
+                    } catch (e) {
+                        this.rebalanceMessage = '网络错误';
+                        this.rebalanceIsError = true;
+                    }
+                },
+                async saveRebalance() {
+                    this.rebalanceMessage = '';
+                    this.rebalanceIsError = false;
+                    try {
+                        const res = await fetch('/api/rebalances', {
+                            method: 'POST',
+                            headers: {'Content-Type': 'application/json'},
+                            body: JSON.stringify(this.buildRebalancePayload())
+                        });
+                        const result = await res.json();
+                        if (res.ok) {
+                            this.rebalanceMessage = '调仓计划已保存';
+                            this.rebalancePreview = result.data;
+                            await this.loadRebalances();
+                            await this.selectRebalance(result.data.rebalance_id);
+                        } else {
+                            this.rebalanceMessage = result.detail || '保存调仓计划失败';
+                            this.rebalanceIsError = true;
+                        }
+                    } catch (e) {
+                        this.rebalanceMessage = '网络错误';
+                        this.rebalanceIsError = true;
+                    }
+                },
+                async selectRebalance(rebalanceId) {
+                    try {
+                        const res = await fetch(`/api/rebalances/${encodeURIComponent(rebalanceId)}`);
+                        const result = await res.json();
+                        if (res.ok) {
+                            this.rebalanceDetail = result.data;
+                        } else {
+                            this.rebalanceMessage = result.detail || '加载调仓详情失败';
+                            this.rebalanceIsError = true;
+                        }
+                    } catch (e) {
+                        this.rebalanceMessage = '网络错误';
+                        this.rebalanceIsError = true;
+                    }
+                },
+                async executeRebalance(item) {
+                    if (!confirm(`确认执行调仓 ${item.group_name} 吗？执行后会生成真实交易流水。`)) return;
+                    this.rebalanceMessage = '';
+                    this.rebalanceIsError = false;
+                    try {
+                        const payload = {
+                            trade_date: this.rebalanceForm.rebalance_date || new Date().toISOString().split('T')[0],
+                            note: this.rebalanceForm.note || ''
+                        };
+                        const res = await fetch(`/api/rebalances/${encodeURIComponent(item.rebalance_id)}/execute`, {
+                            method: 'POST',
+                            headers: {'Content-Type': 'application/json'},
+                            body: JSON.stringify(payload)
+                        });
+                        const result = await res.json();
+                        if (res.ok) {
+                            this.rebalanceMessage = `调仓执行成功，已生成 ${result.created || 0} 笔交易`;
+                            await Promise.all([this.loadRebalances(), this.selectRebalance(item.rebalance_id), this.loadTradeData(), this.loadData()]);
+                            if (this.currentTab === 'performance') this.loadPerformanceData();
+                        } else {
+                            this.rebalanceMessage = result.detail || '调仓执行失败';
+                            this.rebalanceIsError = true;
+                        }
+                    } catch (e) {
+                        this.rebalanceMessage = '网络错误';
+                        this.rebalanceIsError = true;
+                    }
+                },
+                async undoRebalance(item) {
+                    const isExecuted = String(item.status || '').toUpperCase() === 'EXECUTED';
+                    const confirmMessage = isExecuted
+                        ? `确认撤销调仓 ${item.group_name || item.rebalance_id} 吗？这会同时回退本次调仓生成的真实交易、持仓变化，并删除调仓计划。`
+                        : `确认撤销调仓 ${item.group_name || item.rebalance_id} 吗？这会删除当前未执行的调仓计划。`;
+                    if (!confirm(confirmMessage)) return;
+                    this.rebalanceMessage = '';
+                    this.rebalanceIsError = false;
+                    try {
+                        const res = await fetch(`/api/rebalances/${encodeURIComponent(item.rebalance_id)}`, {
+                            method: 'DELETE'
+                        });
+                        const result = await res.json();
+                        if (res.ok) {
+                            this.rebalanceMessage = isExecuted
+                                ? '已撤销调仓，相关真实交易与持仓变化已同步回退'
+                                : '已撤销调仓计划';
+                            this.rebalanceIsError = false;
+                            if (this.rebalanceDetail && this.rebalanceDetail.rebalance_id === item.rebalance_id) {
+                                this.rebalanceDetail = null;
+                            }
+                            await Promise.all([this.loadRebalances(), this.loadTradeData(), this.loadData()]);
+                        } else {
+                            this.rebalanceMessage = result.detail || '撤销调仓失败';
+                            this.rebalanceIsError = true;
+                        }
+                    } catch (e) {
+                        this.rebalanceMessage = '网络错误';
+                        this.rebalanceIsError = true;
+                    }
                 },
                 resetTradeForm() {
                     this.tradeForm = {
@@ -1091,7 +1880,10 @@
                         if (res.ok) {
                             this.tradeMessage = result.status === 'empty' ? result.message : successMessage;
                             this.tradeIsError = false;
-                            await Promise.all([this.loadTradeData(), this.loadData()]);
+                            await Promise.all([this.loadTradeData(), this.loadData(), this.loadRebalances()]);
+                            if (this.rebalanceDetail && this.rebalanceDetail.rebalance_id) {
+                                await this.selectRebalance(this.rebalanceDetail.rebalance_id);
+                            }
                             if (this.currentTab === 'performance') this.loadPerformanceData();
                         } else {
                             this.tradeMessage = result.detail || '操作失败';

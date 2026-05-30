@@ -8,20 +8,49 @@
     <script src="https://cdn.jsdelivr.net/npm/vue@2.6.14/dist/vue.js"></script>
 </head>
 <body class="bg-gray-50 text-gray-800">
-    <div id="app" class="max-w-6xl mx-auto p-6">
+    <div id="app" class="max-w-6xl mx-auto p-6" :class="runtimeMode === 'debug' ? 'bg-amber-50/60' : ''">
+        <div v-if="runtimeMode === 'debug'" class="mb-4 rounded-lg border-2 border-amber-300 bg-amber-100 px-4 py-3 shadow-sm">
+            <div class="flex flex-col md:flex-row md:items-center md:justify-between gap-2">
+                <div>
+                    <div class="text-sm font-extrabold tracking-wide text-amber-800">DEBUG MODE</div>
+                    <div class="text-sm text-amber-900">当前收益页的组合编辑、价格刷新和后续操作都只会作用于 debug 数据源，不影响正式数据。</div>
+                </div>
+                <div class="text-xs text-amber-800 break-all" v-if="runtimeInfo && runtimeInfo.debug_base_dir">{{ runtimeInfo.debug_base_dir }}</div>
+            </div>
+        </div>
         <div class="flex flex-col md:flex-row md:items-center md:justify-between gap-4 mb-8 border-b pb-4">
             <div>
                 <h1 class="text-3xl font-bold text-blue-800">股票收益估算</h1>
                 <p class="text-sm text-gray-500 mt-1">默认使用最近一个交易日收盘价；需要实时价时手动点击红色按钮。</p>
             </div>
-            <div class="flex items-center gap-3">
-                <button @click="loadData(false)" :disabled="loading" class="bg-blue-600 text-white px-4 py-2 rounded font-bold hover:bg-blue-700 disabled:opacity-50">
-                    {{ loading && !loadingLive ? '刷新中...' : '刷新最近收盘价' }}
-                </button>
-                <button @click="loadData(true)" :disabled="loading" class="bg-red-600 text-white px-4 py-2 rounded font-bold hover:bg-red-700 disabled:opacity-50">
-                    {{ loading && loadingLive ? '更新中...' : '更新实时价格' }}
-                </button>
-                <a href="/" class="bg-white border border-gray-300 text-gray-700 px-4 py-2 rounded font-bold hover:bg-gray-100">返回首页</a>
+            <div class="flex flex-col items-stretch md:items-end gap-2 w-full md:w-auto">
+                <div class="p-3 rounded shadow-sm border text-sm" :class="runtimeMode === 'debug' ? 'bg-amber-100 border-amber-300' : 'bg-white border-gray-200'">
+                    <div class="flex flex-col md:flex-row md:items-center md:justify-between gap-2">
+                        <div>
+                            <div class="text-xs text-gray-500">当前数据源</div>
+                            <div class="flex items-center gap-2 mt-1">
+                                <span class="px-2 py-1 rounded text-xs font-bold" :class="runtimeMode === 'debug' ? 'bg-amber-200 text-amber-800' : 'bg-emerald-100 text-emerald-700'">
+                                    {{ runtimeMode === 'debug' ? 'DEBUG' : 'LIVE' }}
+                                </span>
+                                <span class="text-xs text-gray-500" v-if="runtimeInfo">{{ runtimeMode === 'debug' ? runtimeInfo.debug_base_dir : runtimeInfo.live_base_dir }}</span>
+                            </div>
+                        </div>
+                        <div class="flex flex-wrap gap-2">
+                            <button @click="setRuntimeMode('live')" :disabled="runtimeLoading || runtimeMode === 'live'" class="bg-white border border-gray-300 text-gray-700 px-3 py-1 rounded text-xs font-bold hover:bg-gray-100 disabled:opacity-50">切回正式</button>
+                            <button @click="setRuntimeMode('debug')" :disabled="runtimeLoading || runtimeMode === 'debug'" class="bg-amber-500 text-white px-3 py-1 rounded text-xs font-bold hover:bg-amber-600 disabled:opacity-50">进入 Debug</button>
+                            <button @click="setRuntimeMode('debug', true)" :disabled="runtimeLoading" class="bg-slate-700 text-white px-3 py-1 rounded text-xs font-bold hover:bg-slate-800 disabled:opacity-50">重置 Debug 副本</button>
+                        </div>
+                    </div>
+                </div>
+                <div class="flex items-center gap-3">
+                    <button @click="loadData(false)" :disabled="loading" class="bg-blue-600 text-white px-4 py-2 rounded font-bold hover:bg-blue-700 disabled:opacity-50">
+                        {{ loading && !loadingLive ? '刷新中...' : '刷新最近收盘价' }}
+                    </button>
+                    <button @click="loadData(true)" :disabled="loading" class="bg-red-600 text-white px-4 py-2 rounded font-bold hover:bg-red-700 disabled:opacity-50">
+                        {{ loading && loadingLive ? '更新中...' : '更新实时价格' }}
+                    </button>
+                    <a href="/" class="bg-white border border-gray-300 text-gray-700 px-4 py-2 rounded font-bold hover:bg-gray-100">返回首页</a>
+                </div>
             </div>
         </div>
 
@@ -48,16 +77,6 @@
                 <div class="space-y-3">
                     <label class="block text-sm font-medium">组合名称</label>
                     <input type="text" v-model="selectedGroup.name" class="w-full p-2 border rounded">
-                    <div class="grid grid-cols-2 gap-3">
-                        <div>
-                            <label class="block text-sm font-medium">手续费率 (%)</label>
-                            <input type="number" step="0.001" min="0" v-model.number="rebalanceFeePct" class="w-full p-2 border rounded">
-                        </div>
-                        <div>
-                            <label class="block text-sm font-medium">最低手续费 (CNY)</label>
-                            <input type="number" step="0.01" min="0" v-model.number="rebalanceMinFeeCny" class="w-full p-2 border rounded">
-                        </div>
-                    </div>
                     <div>
                         <label class="block text-sm font-medium">添加标的</label>
                         <select @change="addMember($event.target.value); $event.target.value = ''" class="mt-1 block w-full p-2 border rounded bg-blue-50">
@@ -79,10 +98,8 @@
                             <tr>
                                 <th class="px-3 py-2">标的</th>
                                 <th class="px-3 py-2 text-right">当前百分比</th>
-                                <th class="px-3 py-2 text-right">目标百分比</th>
-                                <th class="px-3 py-2 text-right">调仓动作</th>
+                                <th class="px-3 py-2 text-right">当前价格</th>
                                 <th class="px-3 py-2 text-right">估算金额</th>
-                                <th class="px-3 py-2 text-center">操作</th>
                             </tr>
                         </thead>
                         <tbody>
@@ -93,18 +110,14 @@
                                 </td>
                                 <td class="px-3 py-2 text-right font-bold">{{ member.current_pct.toFixed(2) }}%</td>
                                 <td class="px-3 py-2 text-right">
-                                    <input type="number" step="0.01" min="0" v-model.number="member.config.target_pct" class="w-24 p-1 border rounded text-right font-bold">
-                                </td>
-                                <td class="px-3 py-2 text-right" :class="member.action === 'BUY' ? 'text-blue-600 font-bold' : member.action === 'SELL' ? 'text-orange-600 font-bold' : 'text-gray-500'">
-                                    {{ member.action === 'HOLD' ? '不操作' : (member.action + ' ' + member.shares.toLocaleString()) }}
+                                    <div class="font-bold">{{ Number(member.current_price || 0).toFixed(3) }} {{ member.currency }}</div>
+                                    <div class="text-xs text-gray-500">{{ member.price_source || 'recorded close' }}</div>
+                                    <div v-if="member.price_error || member.fx_error" class="text-xs text-orange-600">已用 fallback 估算</div>
                                 </td>
                                 <td class="px-3 py-2 text-right">¥{{ formatMoney(Math.abs(member.trade_value_cny)) }}</td>
-                                <td class="px-3 py-2 text-center">
-                                    <button @click="removeMember(member.asset_code)" class="text-red-500 hover:text-red-700">删除</button>
-                                </td>
                             </tr>
                             <tr v-if="selectedGroupRows.length === 0">
-                                <td colspan="6" class="text-center py-4 text-gray-500">这个组合还没有标的。</td>
+                                <td colspan="4" class="text-center py-4 text-gray-500">这个组合还没有标的。</td>
                             </tr>
                         </tbody>
                     </table>
@@ -146,7 +159,7 @@
                             <th class="px-3 py-3 text-right">持仓</th>
                             <th class="px-3 py-3 text-right">成本单价</th>
                             <th class="px-3 py-3 text-right">估算价</th>
-                            <th class="px-3 py-3 text-right">估算市值 CNY</th>
+                            <th class="px-3 py-3 text-right">估算市值</th>
                             <th class="px-3 py-3 text-right">估算收益</th>
                             <th class="px-3 py-3">价格来源</th>
                         </tr>
@@ -163,16 +176,27 @@
                                 <div class="text-xs" :class="item.fx_error ? 'text-red-500' : 'text-gray-400'">
                                     {{ item.fx_error ? 'FX失败' : item.fx_source }}{{ item.fx_as_of ? ' / ' + item.fx_as_of : '' }}
                                 </div>
+                                <div v-if="runtimeMode === 'debug'" class="text-xs mt-1" :class="item.fx_debug_status && item.fx_debug_status.includes('回退') ? 'text-amber-700' : 'text-slate-500'">
+                                    {{ item.fx_debug_status || 'FX 调试信息缺失' }}
+                                    <span v-if="item.fx_debug_detail"> / {{ item.fx_debug_detail }}</span>
+                                </div>
                             </td>
                             <td class="px-3 py-3 text-right">{{ Number(item.quantity || 0).toLocaleString() }}</td>
                             <td class="px-3 py-3 text-right">
                                 <div>{{ Number(item.cost_price_local || item.price || 0).toFixed(3) }}</div>
                                 <div class="text-xs text-gray-400">{{ item.cost_source === 'trade' ? '交易成本' : '录入价' }}</div>
                             </td>
-                            <td class="px-3 py-3 text-right font-bold">{{ Number(item.current_price || 0).toFixed(3) }}</td>
-                            <td class="px-3 py-3 text-right font-bold text-blue-600">{{ formatMoney(item.current_value_cny) }}</td>
-                            <td class="px-3 py-3 text-right font-bold" :class="Number(item.gain_cny || 0) >= 0 ? 'text-green-600' : 'text-red-600'">
-                                <div>{{ Number(item.gain_cny || 0) >= 0 ? '+' : '' }}{{ formatMoney(item.gain_cny) }}</div>
+                            <td class="px-3 py-3 text-right font-bold">
+                                <div>{{ Number(item.current_price || 0).toFixed(3) }}</div>
+                                <div v-if="item.price_error || item.fx_error" class="text-xs text-orange-600 font-normal">已用 fallback 估算</div>
+                            </td>
+                            <td class="px-3 py-3 text-right font-bold text-blue-600">
+                                <div>{{ formatMoney(item.current_value_local) }} {{ item.currency }}</div>
+                                <div class="text-xs text-gray-400">≈ ¥{{ formatMoney(item.current_value_cny) }}</div>
+                            </td>
+                            <td class="px-3 py-3 text-right font-bold" :class="Number(item.gain_local || 0) >= 0 ? 'text-green-600' : 'text-red-600'">
+                                <div>{{ Number(item.gain_local || 0) >= 0 ? '+' : '' }}{{ formatMoney(item.gain_local) }} {{ item.currency }}</div>
+                                <div class="text-xs text-gray-400">{{ Number(item.gain_cny || 0) >= 0 ? '+' : '' }}≈ ¥{{ formatMoney(item.gain_cny) }}</div>
                                 <div class="text-xs">{{ Number(item.gain_pct || 0) >= 0 ? '+' : '' }}{{ Number(item.gain_pct || 0).toFixed(2) }}%</div>
                             </td>
                             <td class="px-3 py-3">
@@ -201,8 +225,9 @@
                 rows: [],
                 portfolioGroups: [],
                 selectedGroupId: '',
-                rebalanceFeePct: 0.03,
-                rebalanceMinFeeCny: 0,
+                runtimeMode: 'live',
+                runtimeInfo: null,
+                runtimeLoading: false,
                 loading: false,
                 loadingLive: false,
                 message: '',
@@ -249,21 +274,6 @@
                         const targetPct = Number(member.target_pct || 0);
                         const targetValue = this.selectedGroupTotal * targetPct / 100;
                         const deltaValue = targetValue - currentValue;
-                        const unitValue = Number(row.current_price || row.price || 0) * Number(row.fx_rate || 1);
-                        const feeRate = Math.max(Number(this.rebalanceFeePct || 0) / 100, 0);
-                        const minFee = Math.max(Number(this.rebalanceMinFeeCny || 0), 0);
-                        let action = 'HOLD';
-                        let shares = 0;
-                        if (unitValue > 0 && Math.abs(deltaValue) >= unitValue) {
-                            if (deltaValue > 0) {
-                                const grossBudget = Math.max(deltaValue - minFee, 0) / (1 + feeRate);
-                                shares = Math.max(Math.floor(grossBudget / unitValue) - 1, 0);
-                                action = shares > 0 ? 'BUY' : 'HOLD';
-                            } else {
-                                shares = Math.min(Math.ceil(Math.abs(deltaValue) / Math.max(unitValue * (1 - feeRate), 0.000001)), Math.floor(Number(row.quantity || 0)));
-                                action = shares > 0 ? 'SELL' : 'HOLD';
-                            }
-                        }
                         return {
                             ...row,
                             asset_code: code,
@@ -271,9 +281,7 @@
                             current_pct: this.selectedGroupTotal ? currentValue / this.selectedGroupTotal * 100 : 0,
                             target_value_cny: targetValue,
                             delta_value_cny: deltaValue,
-                            action,
-                            shares,
-                            trade_value_cny: shares * unitValue,
+                            trade_value_cny: Math.abs(deltaValue),
                         };
                     });
                 },
@@ -284,10 +292,50 @@
                 }
             },
             mounted() {
+                this.loadRuntimeMode();
                 this.loadGroups();
                 this.loadData(false);
             },
             methods: {
+                async loadRuntimeMode() {
+                    try {
+                        const res = await fetch('/api/runtime-mode');
+                        const result = await res.json();
+                        if (res.ok && result.data) {
+                            this.runtimeMode = result.data.mode || 'live';
+                            this.runtimeInfo = result.data;
+                        }
+                    } catch (error) {
+                        console.error('Failed to load runtime mode', error);
+                    }
+                },
+                async setRuntimeMode(mode, resetDebug = false) {
+                    const normalizedMode = String(mode || 'live').toLowerCase();
+                    const prompt = normalizedMode === 'debug'
+                        ? (resetDebug ? '确定要重置 debug 数据副本吗？会用当前正式数据重新覆盖 debug 数据。' : '切换到 debug 模式后，这个页面的后续操作都只会写入 debug 数据源。是否继续？')
+                        : '确定要切回正式数据源吗？后续操作会直接影响真实数据。';
+                    if (!confirm(prompt)) return;
+                    this.runtimeLoading = true;
+                    try {
+                        const res = await fetch('/api/runtime-mode', {
+                            method: 'POST',
+                            headers: {'Content-Type': 'application/json'},
+                            body: JSON.stringify({mode: normalizedMode, clone_live: true, reset_debug: resetDebug})
+                        });
+                        const result = await res.json();
+                        if (!res.ok) throw new Error(result.detail || '模式切换失败');
+                        this.runtimeMode = result.data.mode || normalizedMode;
+                        this.runtimeInfo = result.data;
+                        this.message = this.runtimeMode === 'debug' ? '已切换到 debug 数据源' : '已切回正式数据源';
+                        this.isError = false;
+                        await Promise.all([this.loadGroups(), this.loadData(false)]);
+                    } catch (error) {
+                        this.message = error.message || '模式切换失败';
+                        this.isError = true;
+                    } finally {
+                        this.runtimeLoading = false;
+                    }
+                },
                 async loadGroups() {
                     try {
                         const res = await fetch('/api/portfolio-groups');
@@ -344,9 +392,9 @@
                             throw new Error(result.detail || '价格获取失败');
                         }
                         this.rows = result;
-                        const failed = this.rows.filter(item => item.price_error).length;
-                        if (failed > 0) {
-                            this.message = `${failed} 个资产未能获取 provider 价格，已保留录入价用于收益测算。`;
+                        const fallbackRows = this.rows.filter(item => item.price_error || item.fx_error).length;
+                        if (fallbackRows > 0) {
+                            this.message = `${fallbackRows} 个资产本次使用了 fallback 估算，已回退到录入价或录入汇率。`;
                             this.isError = true;
                         }
                     } catch (error) {
