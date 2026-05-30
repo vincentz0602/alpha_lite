@@ -1,0 +1,1397 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>资产管理系统 (Alpha-Lite Tracking)</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://cdn.jsdelivr.net/npm/vue@2.6.14/dist/vue.js"></script>
+    <script src="https://cdn.plot.ly/plotly-2.32.0.min.js"></script>
+</head>
+<body class="bg-gray-50 text-gray-800">
+    <div id="app" class="max-w-6xl mx-auto p-6 relative">
+        <!-- 头部与汇率 -->
+        <div class="flex flex-col md:flex-row justify-between items-center mb-8 border-b pb-4">
+            <h1 class="text-3xl font-bold text-center text-blue-800 mb-4 md:mb-0">资产管理系统 (Alpha-Lite Tracking)</h1>
+            <div class="flex items-center space-x-2 bg-white p-2 rounded shadow-sm">
+                <span class="text-sm font-semibold">全局汇率(最近收盘):</span>
+                <div class="flex items-center">
+                    <span class="text-xs text-gray-500 mr-1">USD</span>
+                    <input type="number" step="0.0001" v-model="globalUsd" class="w-20 p-1 border rounded text-sm focus:ring-blue-500 font-bold text-blue-700">
+                </div>
+                <div class="flex items-center">
+                    <span class="text-xs text-gray-500 mr-1">HKD</span>
+                    <input type="number" step="0.0001" v-model="globalHkd" class="w-20 p-1 border rounded text-sm focus:ring-blue-500 font-bold text-blue-700">
+                </div>
+                <button @click="updateGlobalFx" class="bg-green-600 text-white px-3 py-1 rounded text-sm font-bold hover:bg-green-700">更新表格</button>
+            </div>
+        </div>
+
+        <!-- 选项卡 -->
+        <div class="mb-4 border-b border-gray-200">
+            <ul class="flex flex-wrap -mb-px text-sm font-medium text-center">
+                <li class="mr-2">
+                    <button @click="currentTab = 'editor'" :class="currentTab === 'editor' ? 'inline-block p-4 text-blue-600 border-b-2 border-blue-600 rounded-t-lg active bg-gray-100' : 'inline-block p-4 border-b-2 border-transparent rounded-t-lg hover:text-gray-600 hover:border-gray-300'">📝 资产录入/明细</button>
+                </li>
+                <li class="mr-2">
+                    <button @click="switchToAnalysis" :class="currentTab === 'analysis' ? 'inline-block p-4 text-blue-600 border-b-2 border-blue-600 rounded-t-lg active bg-gray-100' : 'inline-block p-4 border-b-2 border-transparent rounded-t-lg hover:text-gray-600 hover:border-gray-300'">📊 深度分析 (图表)</button>
+                </li>
+                <li class="mr-2">
+                    <button @click="currentTab = 'goal'" :class="currentTab === 'goal' ? 'inline-block p-4 text-blue-600 border-b-2 border-blue-600 rounded-t-lg active bg-gray-100' : 'inline-block p-4 border-b-2 border-transparent rounded-t-lg hover:text-gray-600 hover:border-gray-300'">🎯 目标预测</button>
+                </li>
+                <li class="mr-2">
+                    <button @click="switchToTrades" :class="currentTab === 'trades' ? 'inline-block p-4 text-blue-600 border-b-2 border-blue-600 rounded-t-lg active bg-gray-100' : 'inline-block p-4 border-b-2 border-transparent rounded-t-lg hover:text-gray-600 hover:border-gray-300'">📒 买卖记录</button>
+                </li>
+                <li class="mr-2">
+                    <a href="/returns" class="inline-block p-4 border-b-2 border-transparent rounded-t-lg hover:text-gray-600 hover:border-gray-300">💹 当前收益</a>
+                </li>
+            </ul>
+        </div>
+
+        <!-- Tab 1: 录入明细 -->
+        <div v-show="currentTab === 'editor'" class="grid grid-cols-1 md:grid-cols-3 gap-6">
+            <!-- Left Column: Form -->
+            <div class="md:col-span-1 bg-white p-6 rounded-lg shadow">
+                <h2 class="text-xl font-semibold mb-4 border-b pb-2">💾 手工录入/更新持仓</h2>
+                <form @submit.prevent="submitAsset" class="space-y-4">
+                    <div>
+                        <label class="block text-sm font-medium">1. 所属层级 (Layer)</label>
+                        <select v-model="form.layer" required class="mt-1 block w-full p-2 border rounded">
+                            <option>第一层：绝对防御与备用金水库</option>
+                            <option>第二层：稳健生息大底仓</option>
+                            <option>第三层：核心权益进攻端</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label class="block text-sm font-medium">2. 资产大类 (Category)</label>
+                        <select v-model="form.asset_type" @change="onTypeChange" required class="mt-1 block w-full p-2 border rounded">
+                            <option>单只股票 (Stock)</option>
+                            <option>现金/流动性产品 (Cash/Liquidity)</option>
+                            <option>公募/私募基金 (Fund)</option>
+                            <option>固定收益理财 (Fixed Income)</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label class="block text-sm font-medium">3. 资产代码 (Code)</label>
+                        <input type="text" v-model="form.asset_code" :required="!isCash" class="mt-1 block w-full p-2 border rounded" placeholder="如 PDD, 600519 (现金非必填)">
+                    </div>
+                    <div>
+                        <label class="block text-sm font-medium">4. 资产名称</label>
+                        <input type="text" v-model="form.asset_name" class="mt-1 block w-full p-2 border rounded" placeholder="如 拼多多">
+                    </div>
+                    <div>
+                        <label class="block text-sm font-medium">5. 所属市场</label>
+                        <select v-model="form.market" required class="mt-1 block w-full p-2 border rounded" :disabled="isCash">
+                            <option>A股</option>
+                            <option>港股</option>
+                            <option>美股</option>
+                            <option>场外理财/现金</option>
+                        </select>
+                    </div>
+                    
+                    <!-- If NOT Cash -->
+                    <template v-if="!isCash">
+                        <div class="grid grid-cols-2 gap-4">
+                            <div>
+                                <label class="block text-sm font-medium">6. 币种</label>
+                                <select v-model="form.currency" required class="mt-1 block w-full p-2 border rounded">
+                                    <option>CNY</option>
+                                    <option>USD</option>
+                                    <option>HKD</option>
+                                </select>
+                            </div>
+                            <div>
+                                <label class="block text-sm font-medium">汇报汇率</label>
+                                <input type="number" step="0.0001" v-model="form.fx_rate" required class="mt-1 block w-full p-2 border rounded">
+                            </div>
+                        </div>
+                        <div class="grid grid-cols-2 gap-4">
+                            <div>
+                                <label class="block text-sm font-medium">7. 数量/份额</label>
+                                <input type="number" step="0.01" v-model="form.quantity" required class="mt-1 block w-full p-2 border rounded">
+                            </div>
+                            <div>
+                                <label class="block text-sm font-medium">8. 单价/净值</label>
+                                <input type="number" step="0.0001" v-model="form.price" required class="mt-1 block w-full p-2 border rounded">
+                            </div>
+                        </div>
+                    </template>
+
+                    <!-- If Cash -->
+                    <template v-else>
+                        <div>
+                            <label class="block text-sm font-medium text-blue-700">6. 现金总金额 (等效人民币 CNY)</label>
+                            <input type="number" step="0.01" v-model="form.quantity" required class="mt-1 block w-full p-2 border rounded border-blue-400 bg-blue-50" placeholder="直接输入人民币金额">
+                            <p class="text-xs text-gray-500 mt-1">现金类资产默认计价币种为CNY，单价与汇率按1.0计算。</p>
+                        </div>
+                    </template>
+
+                    <div>
+                        <label class="block text-sm font-medium">生效日期</label>
+                        <input type="date" v-model="form.record_date" required class="mt-1 block w-full p-2 border rounded">
+                    </div>
+                    
+                    <div class="flex space-x-4">
+                        <button type="submit" class="flex-1 bg-blue-600 text-white p-2 rounded hover:bg-blue-700 font-bold">
+                            {{ form.uid ? '🔄 保存修改' : '💾 保存资产' }}
+                        </button>
+                        <button type="button" v-if="form.uid" @click="resetForm" class="flex-1 bg-gray-400 text-white p-2 rounded hover:bg-gray-500 font-bold">
+                            ❌ 取消修改
+                        </button>
+                    </div>
+                    
+                    <div v-if="message" :class="{'text-green-600': !isError, 'text-red-600': isError}" class="mt-2 text-sm font-semibold">
+                        {{ message }}
+                    </div>
+                </form>
+            </div>
+
+            <!-- Right Column: List -->
+            <div class="md:col-span-2 bg-white p-6 rounded-lg shadow">
+                <div class="flex justify-between items-center mb-4 border-b pb-2">
+                    <h2 class="text-xl font-semibold">📊 当前层级资产明细</h2>
+                    <div class="text-lg font-bold text-blue-800">总净值: ¥{{ totalCny }}</div>
+                </div>
+                
+                <div class="overflow-x-auto">
+                    <table class="min-w-full text-sm text-left">
+                        <thead class="text-xs text-gray-700 uppercase bg-gray-100">
+                            <tr>
+                                <th class="px-3 py-2">代码 / 名称</th>
+                                <th class="px-3 py-2">层级</th>
+                                <th class="px-3 py-2">类型/市场</th>
+                                <th class="px-3 py-2 text-right">持仓</th>
+                                <th class="px-3 py-2 text-right">当前单价</th>
+                                <th class="px-3 py-2 text-right">等效CNY (¥)</th>
+                                <th class="px-3 py-2 text-center">操作</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <tr v-for="item in sortedAssets" :key="item.asset_code" class="border-b hover:bg-gray-50">
+                                <td class="px-3 py-2">
+                                    <div class="font-bold">{{ item.asset_code }}</div>
+                                    <div class="text-gray-500 text-xs">{{ item.asset_name }}</div>
+                                </td>
+                                <td class="px-3 py-2">
+                                    <span class="px-2 py-1 rounded text-xs text-white" :class="getLayerColor(item.layer)">{{ item.layer }}</span>
+                                </td>
+                                <td class="px-3 py-2">
+                                    <div>{{ item.asset_type }}</div>
+                                    <div class="text-gray-500 text-xs">{{ item.market }} ({{ item.currency }})</div>
+                                </td>
+                                <td class="px-3 py-2 text-right">{{ Number(item.quantity).toLocaleString() }}</td>
+                                <td class="px-3 py-2 text-right">{{ Number(item.price).toFixed(2) }}</td>
+                                <td class="px-3 py-2 text-right font-bold text-blue-600">{{ Number(item.value_cny).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2}) }}</td>
+                                <td class="px-3 py-2 text-center">
+                                    <button @click="editAsset(item)" class="text-blue-500 hover:text-blue-700 mr-2">✏️</button>
+                                    <button @click="deleteAsset(item)" class="text-red-500 hover:text-red-700">❌</button>
+                                </td>
+                            </tr>
+                            <tr v-if="assets.length === 0">
+                                <td colspan="7" class="text-center py-4 text-gray-500">当前没有数据，请在左侧录入资产</td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+
+        <!-- Tab 2: 深度分析 -->
+        <div v-show="currentTab === 'analysis'" class="space-y-6">
+            <div class="flex justify-end">
+                <button @click="toggleChartMode" class="bg-indigo-600 text-white px-4 py-2 rounded shadow hover:bg-indigo-700 font-bold text-sm">
+                    🔀 切换视图模式：{{ chartMode === 'value' ? '具体数字模式' : '折算比例模式 (%)' }}
+                </button>
+            </div>
+            <div class="bg-white p-6 rounded-lg shadow">
+                <h2 class="text-xl font-semibold mb-2 border-b pb-2">结构分布 (最新一期)单位: 万元</h2>
+                <div id="sunburstChart" style="width:100%;height:500px;"></div>
+            </div>
+            
+            <div class="bg-white p-6 rounded-lg shadow">
+                <h2 class="text-xl font-semibold mb-2 border-b pb-2">总市值变化趋势 (单位: 万元)</h2>
+                <div id="totalLineChart" style="width:100%;height:400px;"></div>
+            </div>
+            
+            <div class="bg-white p-6 rounded-lg shadow">
+                <h2 class="text-xl font-semibold mb-2 border-b pb-2">底层资产变化趋势 (单位: 万元)</h2>
+                <div id="assetsLineChart" style="width:100%;height:500px;"></div>
+            </div>
+        </div>
+
+        <!-- Tab 3: 目标预测 -->
+        <div v-show="currentTab === 'goal'" class="space-y-6">
+            <div class="bg-white p-6 rounded-lg shadow">
+                <div class="flex justify-between items-center mb-4 border-b pb-2">
+                    <h2 class="text-xl font-semibold">🎯 长期目标预测分析 (单位: 万元)</h2>
+                    <button @click="saveGoalDefaults" class="bg-indigo-100 text-indigo-700 px-4 py-1 rounded text-sm hover:bg-indigo-200 font-bold border border-indigo-300">
+                        💾 保存当前预测属性为默认值
+                    </button>
+                </div>
+                
+                <div class="grid grid-cols-1 md:grid-cols-4 gap-6 mb-6">
+                    <div>
+                        <label class="block text-sm font-medium text-gray-700">总目标 (万元)</label>
+                        <input type="number" v-model.number="goalTargetWan" class="mt-1 block w-full p-2 border rounded font-bold text-blue-700">
+                    </div>
+                    <div>
+                        <label class="block text-sm font-medium text-gray-700">预测时长 (年)</label>
+                        <input type="number" v-model.number="goalYears" class="mt-1 block w-full p-2 border rounded font-bold">
+                    </div>
+                    <div class="bg-gray-50 p-3 rounded border border-gray-200">
+                        <label class="block text-xs font-medium text-gray-500">当前总资产 (万元)</label>
+                        <div class="text-lg font-bold">{{ currentTotalWan.toFixed(2) }}</div>
+                    </div>
+                    <div class="bg-blue-50 p-3 rounded border border-blue-200">
+                        <label class="block text-xs font-medium text-gray-500">当前达成度</label>
+                        <div class="text-xl font-bold text-blue-600">{{ goalTargetWan ? ((currentTotalWan / goalTargetWan) * 100).toFixed(2) : 0 }}%</div>
+                    </div>
+                </div>
+
+                <h3 class="text-lg font-semibold mb-3 border-l-4 border-blue-500 pl-2">各层级当前占比与预期年化设定</h3>
+                <div class="overflow-x-auto mb-6">
+                    <table class="min-w-full text-sm text-left border">
+                        <thead class="bg-gray-100 uppercase text-xs">
+                            <tr>
+                                <th class="px-3 py-2 border-b">层级</th>
+                                <th class="px-3 py-2 border-b">当前金额 (万)</th>
+                                <th class="px-3 py-2 border-b">预期年化收益率 (%)</th>
+                                <th class="px-3 py-2 border-b">{{ goalYears }}年后预测本息 (万)</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <tr>
+                                <td class="px-3 py-2 border-b text-green-700 font-bold">第一层 (防御与备用金)</td>
+                                <td class="px-3 py-2 border-b"><input type="number" step="0.1" v-model.number="layer1Wan" class="w-24 p-1 border border-green-300 rounded focus:ring-green-500 font-bold text-green-700"></td>
+                                <td class="px-3 py-2 border-b"><input type="number" step="0.1" v-model.number="goalRate1" class="w-24 p-1 border rounded focus:ring-green-500"></td>
+                                <td class="px-3 py-2 border-b text-gray-600">{{ futureLayer1Wan.toFixed(2) }}</td>
+                            </tr>
+                            <tr>
+                                <td class="px-3 py-2 border-b text-yellow-700 font-bold">第二层 (稳健大底仓)</td>
+                                <td class="px-3 py-2 border-b"><input type="number" step="0.1" v-model.number="layer2Wan" class="w-24 p-1 border border-yellow-300 rounded focus:ring-yellow-500 font-bold text-yellow-700"></td>
+                                <td class="px-3 py-2 border-b"><input type="number" step="0.1" v-model.number="goalRate2" class="w-24 p-1 border rounded focus:ring-yellow-500"></td>
+                                <td class="px-3 py-2 border-b text-gray-600">{{ futureLayer2Wan.toFixed(2) }}</td>
+                            </tr>
+                            <tr class="bg-red-50">
+                                <td class="px-3 py-2 border-b text-red-700 font-bold">第三层 (进攻端) - 需要/实际</td>
+                                <td class="px-3 py-2 border-b font-bold">{{ layer3Wan.toFixed(2) }}</td>
+                                <td class="px-3 py-2 border-b">
+                                    <div class="flex items-center space-x-2">
+                                        <input type="number" step="0.1" v-model.number="goalRate3" class="w-24 p-1 border border-red-300 rounded font-bold text-red-600 focus:ring-red-500">
+                                        <span class="text-xs text-gray-500">动态计算达标需: <span class="bg-yellow-200 px-1 py-0.5 rounded font-bold">{{ requiredRate3.toFixed(2) }}%</span></span>
+                                    </div>
+                                </td>
+                                <td class="px-3 py-2 border-b font-bold text-red-700">{{ futureLayer3Wan.toFixed(2) }}</td>
+                            </tr>
+                        </tbody>
+                        <tfoot class="bg-gray-50 font-bold">
+                            <tr>
+                                <td class="px-3 py-2">按当前设定测算总计</td>
+                                <td class="px-3 py-2">{{ currentTotalWan.toFixed(2) }}</td>
+                                <td class="px-3 py-2 text-right">最终预测资金:</td>
+                                <td class="px-3 py-2 text-blue-700 text-lg">{{ futureTotalWan.toFixed(2) }}</td>
+                            </tr>
+                        </tfoot>
+                    </table>
+                </div>
+
+                <div class="mt-4 p-4 bg-blue-50 border border-blue-200 rounded text-gray-800">
+                    <p class="mb-2">
+                        💡 <strong>达标测算结论：</strong> 依据当前结构，若想在 <strong>{{ goalYears }}年</strong> 后达到总资金 <strong>{{ goalTargetWan }}万</strong>，并且假定第一层和第二层保持设定的年化增长，那么核心权益层（第三层）的预期年化必须达到 <strong><span class="text-red-600 font-bold text-lg">{{ requiredRate3.toFixed(2) }}%</span></strong> 。
+                    </p>
+                    <p>
+                        根据当前你在上方自行设定的各层增长率进行模拟，<strong>{{ goalYears }}年</strong> 后的理论总资产为 <strong :class="futureTotalWan >= goalTargetWan ? 'text-green-600' : 'text-red-500'">{{ futureTotalWan.toFixed(2) }} 万</strong>，届时预计达成最终目标的 <strong :class="futureTotalWan >= goalTargetWan ? 'text-green-600' : 'text-red-500'">{{ goalTargetWan ? ((futureTotalWan / goalTargetWan) * 100).toFixed(2) : 0 }}%</strong>。
+                    </p>
+                </div>
+
+                <h3 class="text-lg font-semibold mt-10 mb-3 border-l-4 border-purple-500 pl-2">🔍 第三层 (核心权益) 个股目标价精准测算</h3>
+                <div class="overflow-x-auto mb-6">
+                    <table class="min-w-full text-sm text-left border">
+                        <thead class="bg-purple-50 uppercase text-xs">
+                            <tr>
+                                <th class="px-3 py-2 border-b">资产代码 / 名称</th>
+                                <th class="px-3 py-2 border-b">当前持仓(股)</th>
+                                <th class="px-3 py-2 border-b">当前单价</th>
+                                <th class="px-3 py-2 border-b text-purple-700">预期目标价</th>
+                                <th class="px-3 py-2 border-b">预期收益率</th>
+                                <th class="px-3 py-2 border-b">当前市值 (万)</th>
+                                <th class="px-3 py-2 border-b">达成市值 (万)</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <tr v-for="item in layer3AssetsList" :key="item.uid">
+                                <td class="px-3 py-2 border-b font-bold">{{ item.asset_name }} ({{ item.asset_code }})</td>
+                                <td class="px-3 py-2 border-b">
+                                    <input type="number" step="100" v-model.number="item.quantity" @input="updateItemValue(item)" class="w-24 p-1 border border-blue-300 rounded focus:ring-blue-500 font-bold text-blue-700">
+                                </td>
+                                <td class="px-3 py-2 border-b">{{ Number(item.price).toFixed(3) }}</td>
+                                <td class="px-3 py-2 border-b">
+                                    <input type="number" step="0.01" v-model.number="item.target_price" class="w-24 p-1 border border-purple-300 rounded focus:ring-purple-500 font-bold text-purple-700">
+                                </td>
+                                <td class="px-3 py-2 border-b" :class="item.target_price >= item.price ? 'text-green-600' : 'text-red-500'">
+                                    {{ item.price ? (((item.target_price / item.price) - 1) * 100).toFixed(2) : 0 }}%
+                                </td>
+                                <td class="px-3 py-2 border-b">{{ (item.value_cny / 10000).toFixed(2) }}</td>
+                                <td class="px-3 py-2 border-b text-purple-700 font-bold">{{ item.price ? ((item.value_cny / 10000) * (item.target_price / item.price)).toFixed(2) : 0 }}</td>
+                            </tr>
+                        </tbody>
+                        <tfoot class="bg-gray-50 font-bold border-t-2 border-purple-200">
+                            <tr>
+                                <td colspan="4" class="px-3 py-2 text-right">第三层汇总合计 (绝对值)：</td>
+                                <td class="px-3 py-2 text-purple-700">{{ layer3ImpliedYield.toFixed(2) }}%</td>
+                                <td class="px-3 py-2">{{ layer3Wan.toFixed(2) }}</td>
+                                <td class="px-3 py-2 text-purple-700">{{ layer3TargetTotalWan.toFixed(2) }}</td>
+                            </tr>
+                            <tr class="bg-purple-50 text-sm">
+                                <td colspan="7" class="px-3 py-2 text-right">
+                                    <span class="mr-6">折合年化收益率 (基于 {{ goalYears }} 年): <span class="text-blue-700 text-base">{{ layer3AnnualizedYield.toFixed(2) }}%</span></span>
+                                    <span>距达标年化差额: 
+                                        <span :class="layer3YieldGap >= 0 ? 'text-green-600' : 'text-red-600'" class="text-base font-bold">
+                                            {{ layer3YieldGap > 0 ? '+' : '' }}{{ layer3YieldGap.toFixed(2) }}%
+                                        </span>
+                                    </span>
+                                </td>
+                            </tr>
+                            <tr class="bg-blue-50 text-sm border-t border-blue-200">
+                                <td colspan="7" class="px-3 py-3 text-right">
+                                    <span class="mr-6 font-bold text-gray-800">结合第一二层最终达成预测: <span class="text-blue-800 text-lg">{{ combinedFinalTotalWan.toFixed(2) }} 万</span></span>
+                                    <span class="font-bold">距 {{ goalTargetWan }} 万总目标金额差: 
+                                        <span :class="combinedGapWan >= 0 ? 'text-green-600' : 'text-red-600'" class="text-lg">
+                                            {{ combinedGapWan > 0 ? '+' : '' }}{{ combinedGapWan.toFixed(2) }} 万
+                                        </span>
+                                    </span>
+                                </td>
+                            </tr>
+                        </tfoot>
+                        </table>
+                </div>
+                <div class="mt-2 text-sm text-gray-600">
+                    * 上述表格可针对每一只股票进行目标价独立输入。系统将根据您上方全局设置的<strong>预测时长 ({{ goalYears }}年)</strong>，折算出隐含的<strong>对应年化收益率 ({{ layer3AnnualizedYield.toFixed(2) }}%)</strong>，并自动与达标所需的刚需年化率进行比较，得出<strong>距离目标收益率的差距 ({{ layer3YieldGap.toFixed(2) }}%)</strong>。
+                </div>
+            </div>
+        </div>
+
+        <!-- Tab 4: 买卖记录 -->
+        <div v-show="currentTab === 'trades'" class="grid grid-cols-1 md:grid-cols-3 gap-6">
+            <div class="md:col-span-1 bg-white p-6 rounded-lg shadow">
+                <h2 class="text-xl font-semibold mb-4 border-b pb-2">📒 记录买卖交易</h2>
+                <form @submit.prevent="submitTrade" class="space-y-3">
+                    <div>
+                        <label class="block text-sm font-medium">交易日期</label>
+                        <input type="date" v-model="tradeForm.trade_date" required class="mt-1 block w-full p-2 border rounded">
+                    </div>
+                    <div class="grid grid-cols-2 gap-3">
+                        <div>
+                            <label class="block text-sm font-medium">方向</label>
+                            <select v-model="tradeForm.side" required class="mt-1 block w-full p-2 border rounded">
+                                <option>BUY</option>
+                                <option>SELL</option>
+                            </select>
+                        </div>
+                        <div>
+                            <label class="block text-sm font-medium">市场</label>
+                            <select v-model="tradeForm.market" required class="mt-1 block w-full p-2 border rounded">
+                                <option>美股</option>
+                                <option>港股</option>
+                                <option>A股</option>
+                            </select>
+                        </div>
+                    </div>
+                    <div class="grid grid-cols-2 gap-3">
+                        <div class="col-span-2">
+                            <label class="block text-sm font-medium">从已有股票填入</label>
+                            <select @change="fillTradeFromAssetCode($event.target.value); $event.target.value = ''" class="mt-1 block w-full p-2 border rounded bg-blue-50">
+                                <option value="">选择右侧/当前已有股票...</option>
+                                <option v-for="item in tradeSelectableAssets" :key="item.uid || item.asset_code" :value="item.asset_code">
+                                    {{ item.asset_code }} - {{ item.asset_name }} / {{ item.currency }}
+                                </option>
+                            </select>
+                        </div>
+                        <div>
+                            <label class="block text-sm font-medium">资产代码</label>
+                            <input type="text" v-model="tradeForm.asset_code" required class="mt-1 block w-full p-2 border rounded" placeholder="如 PDD / 0700">
+                        </div>
+                        <div>
+                            <label class="block text-sm font-medium">资产名称</label>
+                            <input type="text" v-model="tradeForm.asset_name" class="mt-1 block w-full p-2 border rounded" placeholder="可选">
+                        </div>
+                    </div>
+                    <div class="grid grid-cols-2 gap-3">
+                        <div>
+                            <label class="block text-sm font-medium">币种</label>
+                            <select v-model="tradeForm.currency" required class="mt-1 block w-full p-2 border rounded">
+                                <option>USD</option>
+                                <option>HKD</option>
+                                <option>CNY</option>
+                            </select>
+                        </div>
+                        <div>
+                            <label class="block text-sm font-medium">数量</label>
+                            <input type="number" step="0.0001" min="0.0001" v-model.number="tradeForm.quantity" required class="mt-1 block w-full p-2 border rounded">
+                        </div>
+                    </div>
+                    <div class="grid grid-cols-2 gap-3">
+                        <div>
+                            <label class="block text-sm font-medium">成交价</label>
+                            <input type="number" step="0.0001" min="0" v-model.number="tradeForm.price" required class="mt-1 block w-full p-2 border rounded">
+                        </div>
+                    </div>
+                    <div class="grid grid-cols-2 gap-3">
+                        <div>
+                            <label class="block text-sm font-medium">费用</label>
+                            <input type="number" step="0.0001" min="0" v-model.number="tradeForm.fee" class="mt-1 block w-full p-2 border rounded">
+                            <p class="text-xs text-gray-500 mt-1">按成交单手工填写；留空或 0 表示不计费用</p>
+                        </div>
+                        <div>
+                            <label class="block text-sm font-medium">税费</label>
+                            <input type="number" step="0.0001" min="0" v-model.number="tradeForm.tax" class="mt-1 block w-full p-2 border rounded">
+                        </div>
+                    </div>
+                    <div>
+                        <label class="block text-sm font-medium">备注</label>
+                        <input type="text" v-model="tradeForm.notes" class="mt-1 block w-full p-2 border rounded" placeholder="如 分批建仓 / 止盈">
+                    </div>
+                    <div class="flex space-x-3 pt-1">
+                        <button type="submit" class="flex-1 bg-blue-600 text-white p-2 rounded hover:bg-blue-700 font-bold">保存交易</button>
+                        <button type="button" @click="resetTradeForm" class="flex-1 bg-gray-400 text-white p-2 rounded hover:bg-gray-500 font-bold">重置</button>
+                    </div>
+                    <div v-if="tradeMessage" :class="tradeIsError ? 'text-red-600' : 'text-green-600'" class="text-sm font-semibold">{{ tradeMessage }}</div>
+                </form>
+            </div>
+
+            <div class="md:col-span-2 space-y-6">
+                <div class="bg-white p-6 rounded-lg shadow">
+                    <div class="flex justify-between items-center mb-3 border-b pb-2">
+                        <h2 class="text-xl font-semibold">📌 当前持仓与平均成本</h2>
+                        <div class="flex space-x-2">
+                            <button @click="switchToPerformance" class="bg-purple-600 text-white px-3 py-1 rounded text-sm font-bold hover:bg-purple-700">查看收益曲线</button>
+                            <button @click="undoTradeAction" class="bg-gray-700 text-white px-3 py-1 rounded text-sm font-bold hover:bg-gray-800" :disabled="!tradeHistory.undo_count">撤销</button>
+                            <button @click="redoTradeAction" class="bg-gray-500 text-white px-3 py-1 rounded text-sm font-bold hover:bg-gray-600" :disabled="!tradeHistory.redo_count">反撤销</button>
+                            <button @click="bootstrapTradesFromAssets" class="bg-green-600 text-white px-3 py-1 rounded text-sm font-bold hover:bg-green-700">导入当前股票</button>
+                            <button @click="loadTradeData" class="bg-indigo-600 text-white px-3 py-1 rounded text-sm font-bold hover:bg-indigo-700">刷新</button>
+                        </div>
+                    </div>
+                    <div class="text-xs text-gray-500 mb-3">可撤销 {{ tradeHistory.undo_count || 0 }} 步，可反撤销 {{ tradeHistory.redo_count || 0 }} 步。最新操作：{{ tradeHistory.latest_undo ? tradeHistory.latest_undo.action : '无' }}</div>
+                    <div class="overflow-x-auto">
+                        <table class="min-w-full text-sm text-left">
+                            <thead class="text-xs text-gray-700 uppercase bg-gray-100">
+                                <tr>
+                                    <th class="px-3 py-2">代码 / 名称</th>
+                                    <th class="px-3 py-2">市场/币种</th>
+                                    <th class="px-3 py-2 text-right">持仓数量</th>
+                                    <th class="px-3 py-2 text-right">平均成本(本币)</th>
+                                    <th class="px-3 py-2 text-right">已实现盈亏(本币)</th>
+                                    <th class="px-3 py-2 text-center">填入</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <tr v-for="item in tradeSummary" :key="item.asset_code" class="border-b hover:bg-gray-50">
+                                    <td class="px-3 py-2">
+                                        <div class="font-bold">{{ item.asset_code }}</div>
+                                        <div class="text-xs text-gray-500">{{ item.asset_name }}</div>
+                                    </td>
+                                    <td class="px-3 py-2">{{ item.market }} / {{ item.currency }}</td>
+                                    <td class="px-3 py-2 text-right font-bold">{{ Number(item.position_qty).toLocaleString(undefined, {maximumFractionDigits: 4}) }}</td>
+                                    <td class="px-3 py-2 text-right">{{ Number(item.avg_cost_local).toFixed(4) }}</td>
+                                    <td class="px-3 py-2 text-right" :class="Number(item.realized_pnl_local) >= 0 ? 'text-green-600 font-bold' : 'text-red-600 font-bold'">
+                                        {{ Number(item.realized_pnl_local) >= 0 ? '+' : '' }}{{ Number(item.realized_pnl_local).toLocaleString(undefined, {minimumFractionDigits: 4, maximumFractionDigits: 4}) }} {{ item.currency }}
+                                    </td>
+                                    <td class="px-3 py-2 text-center">
+                                        <button @click="fillTradeFromAssetCode(item.asset_code)" class="text-blue-600 hover:text-blue-800 font-bold text-xs">填入</button>
+                                    </td>
+                                </tr>
+                                <tr v-if="tradeSummary.length === 0">
+                                    <td colspan="5" class="text-center py-4 text-gray-500">暂无交易记录，无法计算持仓均价。</td>
+                                </tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+
+                <div class="bg-white p-6 rounded-lg shadow">
+                    <h2 class="text-xl font-semibold mb-3 border-b pb-2">🧾 交易流水</h2>
+                    <div class="overflow-x-auto">
+                        <table class="min-w-full text-sm text-left">
+                            <thead class="text-xs text-gray-700 uppercase bg-gray-100">
+                                <tr>
+                                    <th class="px-3 py-2">日期</th>
+                                    <th class="px-3 py-2">代码</th>
+                                    <th class="px-3 py-2">方向</th>
+                                    <th class="px-3 py-2 text-right">数量</th>
+                                    <th class="px-3 py-2 text-right">价格</th>
+                                    <th class="px-3 py-2 text-right">费用+税</th>
+                                    <th class="px-3 py-2">费用来源</th>
+                                    <th class="px-3 py-2 text-right">净额(本币)</th>
+                                    <th class="px-3 py-2 text-center">操作</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <tr v-for="item in trades" :key="item.uid" class="border-b hover:bg-gray-50">
+                                    <td class="px-3 py-2">{{ item.date }}</td>
+                                    <td class="px-3 py-2">{{ item.asset_code }}</td>
+                                    <td class="px-3 py-2" :class="item.side === 'BUY' ? 'text-blue-600 font-bold' : 'text-orange-600 font-bold'">{{ item.side }}</td>
+                                    <td class="px-3 py-2 text-right">{{ Number(item.quantity).toLocaleString(undefined, {maximumFractionDigits: 4}) }}</td>
+                                    <td class="px-3 py-2 text-right">{{ Number(item.price).toFixed(4) }}</td>
+                                    <td class="px-3 py-2 text-right">{{ (Number(item.fee || 0) + Number(item.tax || 0)).toFixed(4) }}</td>
+                                    <td class="px-3 py-2">
+                                        <span class="px-2 py-1 rounded text-xs" :class="item.fee_source === 'estimated' ? 'bg-orange-100 text-orange-700' : item.fee_source === 'manual' ? 'bg-blue-100 text-blue-700' : 'bg-gray-100 text-gray-600'">
+                                            {{ item.fee_source || 'none' }}
+                                        </span>
+                                    </td>
+                                    <td class="px-3 py-2 text-right">{{ Number(item.net_local).toFixed(4) }} {{ item.currency }}</td>
+                                    <td class="px-3 py-2 text-center">
+                                        <button @click="deleteTrade(item)" class="text-red-500 hover:text-red-700">❌</button>
+                                    </td>
+                                </tr>
+                                <tr v-if="trades.length === 0">
+                                    <td colspan="9" class="text-center py-4 text-gray-500">暂无交易流水。</td>
+                                </tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Tab 5: 收益曲线 -->
+        <div v-show="currentTab === 'performance'" class="space-y-6">
+            <div class="bg-white p-6 rounded-lg shadow">
+                <div class="flex flex-col md:flex-row md:items-end md:justify-between gap-4 border-b pb-4 mb-4">
+                    <div>
+                        <h2 class="text-xl font-semibold">📈 交易驱动收益曲线</h2>
+                        <p class="text-sm text-gray-500 mt-1">按交易流水逐日重放，费用进入成本与已实现收益；美股与外币估值使用最近收盘价/汇率，缺失时回退到交易价。</p>
+                    </div>
+                    <div class="grid grid-cols-2 md:grid-cols-5 gap-3 text-sm">
+                        <div>
+                            <label class="block text-xs text-gray-500 mb-1">开始日期</label>
+                            <input type="date" v-model="performanceStart" class="w-full p-2 border rounded">
+                        </div>
+                        <div>
+                            <label class="block text-xs text-gray-500 mb-1">结束日期</label>
+                            <input type="date" v-model="performanceEnd" class="w-full p-2 border rounded">
+                        </div>
+                        <div>
+                            <label class="block text-xs text-gray-500 mb-1">频率</label>
+                            <select v-model="performanceFreq" class="w-full p-2 border rounded">
+                                <option value="daily">日线</option>
+                                <option value="weekly">周线</option>
+                            </select>
+                        </div>
+                        <div class="col-span-2 md:col-span-2 flex items-end">
+                            <button @click="loadPerformanceData" class="w-full bg-indigo-600 text-white p-2 rounded font-bold hover:bg-indigo-700" :disabled="performanceLoading">
+                                {{ performanceLoading ? '加载中...' : '刷新曲线' }}
+                            </button>
+                        </div>
+                    </div>
+                </div>
+
+                <div v-if="performanceMessage" class="mb-4 text-sm font-semibold" :class="performanceIsError ? 'text-red-600' : 'text-gray-600'">{{ performanceMessage }}</div>
+
+                <div class="grid grid-cols-2 md:grid-cols-5 gap-3 mb-4">
+                    <div class="bg-gray-50 p-3 rounded border border-gray-200">
+                        <div class="text-xs text-gray-500">总市值(CNY)</div>
+                        <div class="text-lg font-bold text-blue-700">{{ formatCny(latestPerformance.total_value_cny) }}</div>
+                    </div>
+                    <div class="bg-gray-50 p-3 rounded border border-gray-200">
+                        <div class="text-xs text-gray-500">持仓成本(CNY)</div>
+                        <div class="text-lg font-bold">{{ formatCny(latestPerformance.cost_basis_cny) }}</div>
+                    </div>
+                    <div class="bg-gray-50 p-3 rounded border border-gray-200">
+                        <div class="text-xs text-gray-500">未实现盈亏</div>
+                        <div class="text-lg font-bold" :class="Number(latestPerformance.unrealized_pnl_cny || 0) >= 0 ? 'text-green-600' : 'text-red-600'">{{ signedCny(latestPerformance.unrealized_pnl_cny) }}</div>
+                    </div>
+                    <div class="bg-gray-50 p-3 rounded border border-gray-200">
+                        <div class="text-xs text-gray-500">已实现盈亏</div>
+                        <div class="text-lg font-bold" :class="Number(latestPerformance.realized_pnl_cny || 0) >= 0 ? 'text-green-600' : 'text-red-600'">{{ signedCny(latestPerformance.realized_pnl_cny) }}</div>
+                    </div>
+                    <div class="bg-gray-50 p-3 rounded border border-gray-200">
+                        <div class="text-xs text-gray-500">累计费用</div>
+                        <div class="text-lg font-bold text-orange-600">{{ formatCny(latestPerformance.total_fees_cny) }}</div>
+                        <div class="text-xs text-gray-500">估算 {{ formatCny(latestPerformance.estimated_fees_cny) }}</div>
+                    </div>
+                </div>
+
+                <div id="performanceChart" style="width:100%;height:460px;"></div>
+            </div>
+
+            <div class="bg-white p-6 rounded-lg shadow">
+                <h2 class="text-xl font-semibold mb-3 border-b pb-2">📌 最新持仓估值来源</h2>
+                <div class="overflow-x-auto">
+                    <table class="min-w-full text-sm text-left">
+                        <thead class="text-xs text-gray-700 uppercase bg-gray-100">
+                            <tr>
+                                <th class="px-3 py-2">代码 / 名称</th>
+                                <th class="px-3 py-2">市场/币种</th>
+                                <th class="px-3 py-2 text-right">数量</th>
+                                <th class="px-3 py-2 text-right">收盘价</th>
+                                <th class="px-3 py-2 text-right">汇率</th>
+                                <th class="px-3 py-2 text-right">市值(CNY)</th>
+                                <th class="px-3 py-2 text-right">未实现盈亏</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <tr v-for="item in latestPerformance.holdings || []" :key="item.asset_code" class="border-b hover:bg-gray-50">
+                                <td class="px-3 py-2">
+                                    <div class="font-bold">{{ item.asset_code }}</div>
+                                    <div class="text-xs text-gray-500">{{ item.asset_name }}</div>
+                                </td>
+                                <td class="px-3 py-2">{{ item.market }} / {{ item.currency }}</td>
+                                <td class="px-3 py-2 text-right">{{ Number(item.quantity).toLocaleString(undefined, {maximumFractionDigits: 4}) }}</td>
+                                <td class="px-3 py-2 text-right">
+                                    <div>{{ Number(item.close_price).toFixed(4) }}</div>
+                                    <div class="text-xs text-gray-500">{{ item.price_source }}</div>
+                                </td>
+                                <td class="px-3 py-2 text-right">
+                                    <div>{{ Number(item.fx_rate).toFixed(4) }}</div>
+                                    <div class="text-xs text-gray-500">{{ item.fx_source }}</div>
+                                </td>
+                                <td class="px-3 py-2 text-right font-bold text-blue-600">{{ formatCny(item.market_value_cny) }}</td>
+                                <td class="px-3 py-2 text-right" :class="Number(item.unrealized_pnl_cny) >= 0 ? 'text-green-600 font-bold' : 'text-red-600 font-bold'">{{ signedCny(item.unrealized_pnl_cny) }}</td>
+                            </tr>
+                            <tr v-if="!(latestPerformance.holdings || []).length">
+                                <td colspan="7" class="text-center py-4 text-gray-500">暂无持仓曲线数据。</td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        new Vue({
+            el: '#app',
+            data: {
+                currentTab: 'editor',
+                historyData: [],
+                assets: [],
+                message: '',
+                isError: false,
+                globalUsd: 7.23,
+                globalHkd: 0.92,
+                form: {
+                    uid: null,
+                    layer: '第三层：核心权益进攻端',
+                    asset_type: '单只股票 (Stock)',
+                    asset_code: '',
+                    asset_name: '',
+                    market: '美股',
+                    currency: 'USD',
+                    quantity: 0,
+                    price: 1.0,
+                    fx_rate: 7.03,
+                    record_date: new Date().toISOString().split('T')[0]
+                },
+                goalTargetWan: 2000,
+                goalYears: 10,
+                goalRate1: 1.5,
+                goalRate2: 6.0,
+                goalRate3: 10.0,
+                manualLayer1: null,
+                manualLayer2: null,
+                chartMode: 'value',
+                trades: [],
+                tradeSummary: [],
+                tradeMessage: '',
+                tradeIsError: false,
+                tradeHistory: {undo_count: 0, redo_count: 0, latest_undo: null, latest_redo: null},
+                performanceRows: [],
+                performanceFreq: 'daily',
+                performanceStart: '',
+                performanceEnd: new Date().toISOString().split('T')[0],
+                performanceLoading: false,
+                performanceMessage: '',
+                performanceIsError: false,
+                tradeForm: {
+                    trade_date: new Date().toISOString().split('T')[0],
+                    asset_code: '',
+                    asset_name: '',
+                    market: '美股',
+                    currency: 'USD',
+                    side: 'BUY',
+                    quantity: null,
+                    price: null,
+                    fee: 0,
+                    tax: 0,
+                    notes: ''
+                }
+            },
+            computed: {
+                isCash() {
+                    return this.form.asset_type === '现金/流动性产品 (Cash/Liquidity)';
+                },
+                sortedAssets() {
+                    return [...this.assets].sort((a, b) => {
+                        return a.layer.localeCompare(b.layer) || b.value_cny - a.value_cny;
+                    });
+                },
+                tradeSelectableAssets() {
+                    const byCode = {};
+                    this.assets
+                        .filter(item => this.isStockAsset(item))
+                        .forEach(item => { byCode[String(item.asset_code || '').toUpperCase()] = item; });
+                    this.tradeSummary.forEach(item => {
+                        const code = String(item.asset_code || '').toUpperCase();
+                        if (code && !byCode[code]) byCode[code] = item;
+                    });
+                    return Object.values(byCode).sort((a, b) => String(a.asset_code).localeCompare(String(b.asset_code)));
+                },
+                totalCny() {
+                    let total = this.assets.reduce((sum, item) => sum + Number(item.value_cny), 0);
+                    return Number(total).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2});
+                },
+                currentTotalWan() {
+                    return this.layer1Wan + this.layer2Wan + this.layer3Wan;
+                },
+                layer1Wan: {
+                    get() {
+                        if (this.manualLayer1 !== null) return this.manualLayer1;
+                        let total = this.assets.filter(a => a.layer.includes('一')).reduce((sum, item) => sum + Number(item.value_cny), 0);
+                        return total ? total / 10000 : 0;
+                    },
+                    set(val) {
+                        this.manualLayer1 = Number(val) || 0;
+                    }
+                },
+                layer2Wan: {
+                    get() {
+                        if (this.manualLayer2 !== null) return this.manualLayer2;
+                        let total = this.assets.filter(a => a.layer.includes('二')).reduce((sum, item) => sum + Number(item.value_cny), 0);
+                        return total ? total / 10000 : 0;
+                    },
+                    set(val) {
+                        this.manualLayer2 = Number(val) || 0;
+                    }
+                },
+                layer3Wan() {
+                    let total = this.assets.filter(a => a.layer.includes('三')).reduce((sum, item) => sum + Number(item.value_cny), 0);
+                    return total ? total / 10000 : 0;
+                },
+                futureLayer1Wan() {
+                    return this.layer1Wan * Math.pow(1 + this.goalRate1 / 100, this.goalYears);
+                },
+                futureLayer2Wan() {
+                    return this.layer2Wan * Math.pow(1 + this.goalRate2 / 100, this.goalYears);
+                },
+                futureLayer3Wan() {
+                    return this.layer3Wan * Math.pow(1 + this.goalRate3 / 100, this.goalYears);
+                },
+                futureTotalWan() {
+                    return this.futureLayer1Wan + this.futureLayer2Wan + this.futureLayer3Wan;
+                },
+                requiredRate3() {
+                    if (this.layer3Wan <= 0) return 0;
+                    let shortfall = this.goalTargetWan - this.futureLayer1Wan - this.futureLayer2Wan;
+                    if (shortfall <= 0) return 0; // Target already matched by layer 1 and 2
+                    
+                    let reqRatio = shortfall / this.layer3Wan;
+                    let reqRate = (Math.pow(reqRatio, 1 / this.goalYears) - 1) * 100;
+                    return reqRate;
+                },
+                layer3AssetsList() {
+                    return this.assets.filter(a => a.layer.includes('三'));
+                },
+                layer3TargetTotalWan() {
+                    return this.layer3AssetsList.reduce((sum, item) => {
+                        let ratio = item.price ? item.target_price / item.price : 1;
+                        return sum + (item.value_cny / 10000) * ratio;
+                    }, 0);
+                },
+                layer3ImpliedYield() {
+                    if (this.layer3Wan <= 0) return 0;
+                    return ((this.layer3TargetTotalWan / this.layer3Wan) - 1) * 100;
+                },
+                layer3AnnualizedYield() {
+                    if (this.layer3Wan <= 0 || this.goalYears <= 0) return 0;
+                    let ratio = this.layer3TargetTotalWan / this.layer3Wan;
+                    if (ratio < 0) return 0;
+                    return (Math.pow(ratio, 1 / this.goalYears) - 1) * 100;
+                },
+                layer3YieldGap() {
+                    return this.layer3AnnualizedYield - this.requiredRate3;
+                },
+                combinedFinalTotalWan() {
+                    return this.futureLayer1Wan + this.futureLayer2Wan + this.layer3TargetTotalWan;
+                },
+                combinedGapWan() {
+                    return this.combinedFinalTotalWan - this.goalTargetWan;
+                },
+                latestPerformance() {
+                    if (!this.performanceRows || this.performanceRows.length === 0) return {holdings: []};
+                    return this.performanceRows[this.performanceRows.length - 1];
+                }
+            },
+            mounted() {
+                let savedGoal = localStorage.getItem('goalTargetWan');
+                let savedYears = localStorage.getItem('goalYears');
+                if (savedGoal) this.goalTargetWan = Number(savedGoal);
+                if (savedYears) this.goalYears = Number(savedYears);
+                this.loadData();
+                this.loadProviderFx();
+            },
+            methods: {
+                async loadProviderFx() {
+                    try {
+                        const res = await fetch('/api/fx/latest');
+                        const rates = await res.json();
+                        if (res.ok) {
+                            if (rates.USD_CNY && rates.USD_CNY.ok) this.globalUsd = Number(rates.USD_CNY.rate);
+                            if (rates.HKD_CNY && rates.HKD_CNY.ok) this.globalHkd = Number(rates.HKD_CNY.rate);
+                        }
+                    } catch (e) {
+                        console.error('Failed to load provider FX rates', e);
+                    }
+                },
+                saveGoalDefaults() {
+                    localStorage.setItem('goalTargetWan', this.goalTargetWan);
+                    localStorage.setItem('goalYears', this.goalYears);
+                    alert('已保存周期与目标金额为默认值！');
+                },
+                updateItemValue(item) {
+                    // re-calculate value_cny directly from price and fx_rate
+                    // if fx_rate is missing, we assume 1.0 (or we can fallback to implied rate properly)
+                    let fx = item.fx_rate || 1.0;
+                    if (item.quantity && item.price) {
+                        item.value_cny = item.quantity * item.price * fx;
+                    }
+                },
+                onTypeChange() {
+                    if (this.isCash) {
+                        this.form.market = '场外理财/现金';
+                        this.form.currency = 'CNY';
+                        this.form.price = 1.0;
+                        this.form.fx_rate = 1.0;
+                    }
+                },
+                async loadData() {
+                    try {
+                        const res = await fetch('/api/assets');
+                        let fetchedAssets = await res.json();
+                        
+                        // Preserve previous target_price if available
+                        let oldTargets = {};
+                        if (this.assets && this.assets.length > 0) {
+                            this.assets.forEach(a => {
+                                if (a.uid && a.target_price !== undefined) oldTargets[a.uid] = a.target_price;
+                            });
+                        }
+                        
+                        this.assets = fetchedAssets.map(a => ({
+                            ...a,
+                            target_price: oldTargets[a.uid] !== undefined ? oldTargets[a.uid] : Number(a.price)
+                        }));
+                        
+                        // Extract latest fx rates from data to populate the top right boxes
+                        if (this.assets && this.assets.length > 0) {
+                            const usdAsset = this.assets.find(a => a.currency === 'USD');
+                            const hkdAsset = this.assets.find(a => a.currency === 'HKD');
+                            if (usdAsset && usdAsset.fx_rate) this.globalUsd = Number(usdAsset.fx_rate);
+                            if (hkdAsset && hkdAsset.fx_rate) this.globalHkd = Number(hkdAsset.fx_rate);
+                        }
+                    } catch (e) {
+                        console.error('Failed to load assets', e);
+                    }
+                },
+                async updateGlobalFx() {
+                    if (!confirm(`确定要将最新一期的全局汇率更新为: USD=${this.globalUsd}, HKD=${this.globalHkd} 吗？\n注意：这会重新计算表格中所有外币资产的等效人民币价格。`)) return;
+                    try {
+                        const res = await fetch('/api/assets/fx', {
+                            method: 'POST',
+                            headers: {'Content-Type': 'application/json'},
+                            body: JSON.stringify({usd: Number(this.globalUsd), hkd: Number(this.globalHkd)})
+                        });
+                        const result = await res.json();
+                        if (res.ok) {
+                            alert('表格汇率批量更新成功！');
+                            this.loadData();
+                        } else {
+                            alert('汇率更新失败: ' + result.detail);
+                        }
+                    } catch(e) {
+                        alert('网络错误');
+                    }
+                },
+                getLayerColor(layer) {
+                    if (layer.includes('一')) return 'bg-green-500';
+                    if (layer.includes('二')) return 'bg-yellow-500';
+                    if (layer.includes('三')) return 'bg-red-500';
+                    return 'bg-gray-500';
+                },
+                isStockAsset(item) {
+                    const assetType = String(item.asset_type || '');
+                    return assetType.includes('股票') || assetType.includes('Stock') || ['美股', '港股', 'A股'].includes(String(item.market || ''));
+                },
+                fillTradeFromAssetCode(assetCode) {
+                    const code = String(assetCode || '').trim().toUpperCase();
+                    if (!code) return;
+                    const item = this.tradeSelectableAssets.find(asset => String(asset.asset_code || '').toUpperCase() === code);
+                    if (!item) return;
+                    this.tradeForm.asset_code = code;
+                    this.tradeForm.asset_name = item.asset_name || '';
+                    this.tradeForm.market = item.market || this.tradeForm.market;
+                    this.tradeForm.currency = String(item.currency || this.tradeForm.currency || 'CNY').toUpperCase();
+                },
+                toggleChartMode() {
+                    this.chartMode = this.chartMode === 'value' ? 'percent' : 'value';
+                    this.$nextTick(this.drawCharts);
+                },
+                resetForm() {
+                    this.form = {
+                        uid: null,
+                        layer: '第三层：核心权益进攻端',
+                        asset_type: '单只股票 (Stock)',
+                        asset_code: '',
+                        asset_name: '',
+                        market: '美股',
+                        currency: 'USD',
+                        quantity: 0,
+                        price: 1.0,
+                        fx_rate: 7.03,
+                        record_date: new Date().toISOString().split('T')[0]
+                    };
+                    this.message = '';
+                    this.isError = false;
+                },
+                async submitAsset() {
+                    this.message = '';
+                    try {
+                        const res = await fetch('/api/assets', {
+                            method: 'POST',
+                            headers: {'Content-Type': 'application/json'},
+                            body: JSON.stringify(this.form)
+                        });
+                        const result = await res.json();
+                        if (res.ok) {
+                            this.message = '保存成功！';
+                            this.isError = false;
+                            
+                            // Reset uid after successful save so the next submit is an ADD instead of an overwrite
+                            this.resetForm();
+                            this.message = '保存成功！'; // restore message after reset
+                            
+                            this.loadData();
+                            this.loadTradeData();
+                            // Optional check: empty fields
+                        } else {
+                            this.message = result.detail || '保存失败';
+                            this.isError = true;
+                        }
+                    } catch(e) {
+                        this.message = '网络错误';
+                        this.isError = true;
+                    }
+                },
+                editAsset(item) {
+                    // pre-fill the form
+                    // Try to guess the full text for dropdowns exactly
+                    const layerKey = ['第一层：绝对防御与备用金水库', '第二层：稳健生息大底仓', '第三层：核心权益进攻端'].find(x => x.startsWith(item.layer)) || item.layer;
+                    
+                    this.form = {
+                        uid: item.uid,
+                        layer: layerKey,
+                        asset_type: item.asset_type || '单只股票 (Stock)',
+                        asset_code: item.asset_code,
+                        asset_name: item.asset_name || '',
+                        market: item.market,
+                        currency: item.currency,
+                        quantity: Number(item.quantity) || 0,
+                        price: Number(item.price) || 0,
+                        fx_rate: Number(item.fx_rate) || 1.0,
+                        record_date: item.date || new Date().toISOString().split('T')[0]
+                    };
+                    window.scrollTo({ top: 0, behavior: 'smooth' });
+                },
+                async deleteAsset(item) {
+                    if (!confirm(`确定要删除 ${item.asset_code} 吗？`)) return;
+                    try {
+                        const res = await fetch(`/api/assets/${encodeURIComponent(item.uid)}`, {
+                            method: 'DELETE'
+                        });
+                        if (res.ok) {
+                            this.loadData();
+                        } else {
+                            alert('删除失败');
+                        }
+                    } catch(e) {
+                        alert('网络错误');
+                    }
+                },
+                async switchToAnalysis() {
+                    this.currentTab = 'analysis';
+                    try {
+                        const res = await fetch('/api/assets/history');
+                        this.historyData = await res.json();
+                        this.$nextTick(this.drawCharts);
+                    } catch (e) {
+                        console.error('Failed to load history data', e);
+                    }
+                },
+                async switchToTrades() {
+                    this.currentTab = 'trades';
+                    this.loadTradeData();
+                },
+                async switchToPerformance() {
+                    this.currentTab = 'performance';
+                    if (this.performanceRows.length === 0) {
+                        await this.loadPerformanceData();
+                    } else {
+                        this.$nextTick(this.drawPerformanceChart);
+                    }
+                },
+                formatCny(value) {
+                    return '¥' + Number(value || 0).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2});
+                },
+                signedCny(value) {
+                    const numberValue = Number(value || 0);
+                    return (numberValue >= 0 ? '+' : '') + this.formatCny(numberValue);
+                },
+                resetTradeForm() {
+                    this.tradeForm = {
+                        trade_date: new Date().toISOString().split('T')[0],
+                        asset_code: '',
+                        asset_name: '',
+                        market: '美股',
+                        currency: 'USD',
+                        side: 'BUY',
+                        quantity: null,
+                        price: null,
+                        fee: 0,
+                        tax: 0,
+                        notes: ''
+                    };
+                    this.tradeMessage = '';
+                    this.tradeIsError = false;
+                },
+                async loadTradeData() {
+                    try {
+                        const [tradesRes, summaryRes, historyRes] = await Promise.all([
+                            fetch('/api/trades'),
+                            fetch('/api/trades/position-summary'),
+                            fetch('/api/trades/history')
+                        ]);
+                        this.trades = tradesRes.ok ? await tradesRes.json() : [];
+                        this.tradeSummary = summaryRes.ok ? await summaryRes.json() : [];
+                        this.tradeHistory = historyRes.ok ? await historyRes.json() : {undo_count: 0, redo_count: 0, latest_undo: null, latest_redo: null};
+                    } catch (e) {
+                        console.error('Failed to load trade data', e);
+                    }
+                },
+                async undoTradeAction() {
+                    await this.applyTradeHistoryAction('/api/trades/undo', '已撤销最近一次操作');
+                },
+                async redoTradeAction() {
+                    await this.applyTradeHistoryAction('/api/trades/redo', '已反撤销最近一次操作');
+                },
+                async applyTradeHistoryAction(url, successMessage) {
+                    this.tradeMessage = '';
+                    this.tradeIsError = false;
+                    try {
+                        const res = await fetch(url, {method: 'POST'});
+                        const result = await res.json();
+                        if (res.ok) {
+                            this.tradeMessage = result.status === 'empty' ? result.message : successMessage;
+                            this.tradeIsError = false;
+                            await Promise.all([this.loadTradeData(), this.loadData()]);
+                            if (this.currentTab === 'performance') this.loadPerformanceData();
+                        } else {
+                            this.tradeMessage = result.detail || '操作失败';
+                            this.tradeIsError = true;
+                        }
+                    } catch (e) {
+                        this.tradeMessage = '网络错误';
+                        this.tradeIsError = true;
+                    }
+                },
+                async bootstrapTradesFromAssets() {
+                    if (!confirm('将当前资产明细中的股票按当前数量和价格导入为初始买入记录。已有交易记录的股票会跳过，避免重复。是否继续？')) return;
+                    this.tradeMessage = '';
+                    this.tradeIsError = false;
+                    try {
+                        const res = await fetch('/api/trades/bootstrap-from-assets', {method: 'POST'});
+                        const result = await res.json();
+                        if (res.ok) {
+                            this.tradeMessage = `已导入 ${result.created || 0} 只股票，跳过 ${result.skipped || 0} 项。`;
+                            this.tradeIsError = false;
+                            await Promise.all([this.loadTradeData(), this.loadData()]);
+                            if (this.currentTab === 'performance') this.loadPerformanceData();
+                        } else {
+                            this.tradeMessage = result.detail || '导入失败';
+                            this.tradeIsError = true;
+                        }
+                    } catch (e) {
+                        this.tradeMessage = '网络错误';
+                        this.tradeIsError = true;
+                    }
+                },
+                async submitTrade() {
+                    this.tradeMessage = '';
+                    this.tradeIsError = false;
+                    try {
+                        const payload = {
+                            ...this.tradeForm,
+                            asset_code: (this.tradeForm.asset_code || '').trim().toUpperCase(),
+                            asset_name: (this.tradeForm.asset_name || '').trim(),
+                            notes: (this.tradeForm.notes || '').trim()
+                        };
+
+                        const res = await fetch('/api/trades', {
+                            method: 'POST',
+                            headers: {'Content-Type': 'application/json'},
+                            body: JSON.stringify(payload)
+                        });
+                        const result = await res.json();
+                        if (res.ok) {
+                            this.tradeMessage = '交易保存成功';
+                            this.tradeIsError = false;
+                            this.resetTradeForm();
+                            this.tradeMessage = '交易保存成功';
+                            this.loadTradeData();
+                            this.loadData();
+                            if (this.currentTab === 'performance') this.loadPerformanceData();
+                        } else {
+                            this.tradeMessage = result.detail || '交易保存失败';
+                            this.tradeIsError = true;
+                        }
+                    } catch (e) {
+                        this.tradeMessage = '网络错误';
+                        this.tradeIsError = true;
+                    }
+                },
+                async deleteTrade(item) {
+                    if (!confirm(`确定要删除交易 ${item.asset_code} ${item.side} @ ${item.price} 吗？`)) return;
+                    try {
+                        const res = await fetch(`/api/trades/id/${encodeURIComponent(item.uid)}`, {method: 'DELETE'});
+                        if (res.ok) {
+                            this.loadTradeData();
+                            this.loadData();
+                            if (this.currentTab === 'performance') this.loadPerformanceData();
+                        } else {
+                            alert('删除交易失败');
+                        }
+                    } catch (e) {
+                        alert('网络错误');
+                    }
+                },
+                async loadPerformanceData() {
+                    this.performanceLoading = true;
+                    this.performanceMessage = '';
+                    this.performanceIsError = false;
+                    try {
+                        const params = new URLSearchParams({freq: this.performanceFreq});
+                        if (this.performanceStart) params.set('start', this.performanceStart);
+                        if (this.performanceEnd) params.set('end', this.performanceEnd);
+                        const res = await fetch('/api/portfolio/timeseries?' + params.toString());
+                        const result = await res.json();
+                        if (!res.ok) {
+                            this.performanceRows = [];
+                            this.performanceMessage = result.detail || '收益曲线加载失败';
+                            this.performanceIsError = true;
+                            return;
+                        }
+                        this.performanceRows = result;
+                        if (this.performanceRows.length === 0) {
+                            this.performanceMessage = '暂无交易流水，无法生成收益曲线。';
+                        }
+                        this.$nextTick(this.drawPerformanceChart);
+                    } catch (e) {
+                        this.performanceRows = [];
+                        this.performanceMessage = '网络错误';
+                        this.performanceIsError = true;
+                    } finally {
+                        this.performanceLoading = false;
+                    }
+                },
+                drawPerformanceChart() {
+                    const container = document.getElementById('performanceChart');
+                    if (!container) return;
+                    if (!this.performanceRows || this.performanceRows.length === 0) {
+                        Plotly.purge(container);
+                        return;
+                    }
+                    const dates = this.performanceRows.map(row => row.date);
+                    const toWan = values => values.map(value => Number((Number(value || 0) / 10000).toFixed(4)));
+                    const traces = [
+                        {
+                            x: dates,
+                            y: toWan(this.performanceRows.map(row => row.total_value_cny)),
+                            type: 'scatter',
+                            mode: 'lines+markers',
+                            name: '总市值(万CNY)',
+                            line: {color: '#2563eb', width: 3}
+                        },
+                        {
+                            x: dates,
+                            y: toWan(this.performanceRows.map(row => row.net_pnl_cny)),
+                            type: 'scatter',
+                            mode: 'lines+markers',
+                            name: '净收益(万CNY)',
+                            line: {color: '#16a34a', width: 3}
+                        },
+                        {
+                            x: dates,
+                            y: toWan(this.performanceRows.map(row => row.unrealized_pnl_cny)),
+                            type: 'scatter',
+                            mode: 'lines',
+                            name: '未实现收益(万CNY)',
+                            line: {color: '#f59e0b', width: 2, dash: 'dot'}
+                        },
+                        {
+                            x: dates,
+                            y: toWan(this.performanceRows.map(row => row.realized_pnl_cny)),
+                            type: 'scatter',
+                            mode: 'lines',
+                            name: '已实现收益(万CNY)',
+                            line: {color: '#7c3aed', width: 2, dash: 'dash'}
+                        }
+                    ];
+                    Plotly.newPlot(container, traces, {
+                        title: this.performanceFreq === 'weekly' ? '周度收益曲线' : '日度收益曲线',
+                        margin: {l: 60, r: 20, t: 50, b: 50},
+                        yaxis: {title: '万元 CNY', zeroline: true},
+                        xaxis: {title: '日期'},
+                        hovermode: 'x unified',
+                        legend: {orientation: 'h', y: -0.2}
+                    }, {responsive: true});
+                },
+                drawCharts() {
+                    const chartIds = ['sunburstChart', 'totalLineChart', 'assetsLineChart'];
+                    if (typeof Plotly === 'undefined') return;
+                    if (!this.historyData || this.historyData.length === 0) {
+                        chartIds.forEach(id => {
+                            const node = document.getElementById(id);
+                            if (node) Plotly.purge(node);
+                        });
+                        return;
+                    }
+                    
+                    // Convert basic values and sort by date basic
+                    let data = this.historyData.map(d => {
+                        let name = d.asset_name ? d.asset_name : d.asset_code;
+                        let value = Number(d.value_cny || 0) / 10000.0;
+                        return {
+                            ...d,
+                            display_name: name,
+                            date: String(d.date || ''),
+                            layer: String(d.layer || '未分层'),
+                            value_cny_wan: Number.isFinite(value) ? Number(value.toFixed(2)) : 0
+                        };
+                    }).filter(d => d.date && Number.isFinite(d.value_cny_wan));
+                    if (data.length === 0) {
+                        chartIds.forEach(id => {
+                            const node = document.getElementById(id);
+                            if (node) Plotly.purge(node);
+                        });
+                        return;
+                    }
+                    
+                    // 1. Sunburst Chart for latest date
+                    const dates = [...new Set(data.map(d => d.date))].sort();
+                    const latestDate = dates[dates.length - 1];
+                    const latestByAsset = {};
+                    data.sort((a, b) => a.date.localeCompare(b.date)).forEach(d => {
+                        const assetKey = d.uid || d.asset_code || d.display_name;
+                        latestByAsset[assetKey] = d;
+                    });
+                    const latestData = Object.values(latestByAsset);
+                    
+                    let ids = ['root'];
+                    let labels = ['总资产'];
+                    let parents = [''];
+                    let values = [latestData.reduce((sum, d) => sum + d.value_cny_wan, 0)];
+                    
+                    // Unique layers
+                    const layers = [...new Set(latestData.map(d => d.layer))];
+                    layers.forEach(layer => {
+                        ids.push('layer:' + layer);
+                        labels.push(layer);
+                        parents.push('root');
+                        let layerSum = latestData.filter(d => d.layer === layer).reduce((sum, d) => sum + d.value_cny_wan, 0);
+                        values.push(layerSum);
+                    });
+                    
+                    // Base assets
+                    latestData.forEach(d => {
+                        ids.push('asset:' + d.layer + ':' + (d.uid || d.asset_code || d.display_name));
+                        labels.push(d.display_name);
+                        parents.push('layer:' + d.layer);
+                        values.push(d.value_cny_wan);
+                    });
+                    
+                    const sunburstTrace = [{
+                        type: "sunburst",
+                        ids: ids,
+                        labels: labels,
+                        parents: parents,
+                        values: values,
+                        branchvalues: "total",
+                        textinfo: this.chartMode === 'percent' ? "label+percent parent+percent root" : "label+percent parent+value"
+                    }];
+                    Plotly.newPlot('sunburstChart', sunburstTrace, { margin: {l:0, r:0, b:0, t:0} });
+                    
+                    // 2. Total Line Chart
+                    let dateGroups = {};
+                    data.forEach(d => {
+                        if (!dateGroups[d.date]) dateGroups[d.date] = 0;
+                        dateGroups[d.date] += d.value_cny_wan;
+                    });
+                    const dKeys = Object.keys(dateGroups).sort();
+                    const dVals = dKeys.map(k => dateGroups[k]);
+                    
+                    let yTotal = dVals;
+                    let yTotalText = dVals.map(v => v.toFixed(2));
+                    let totalTitle = '总市值变化趋势 (万元)';
+                    
+                    if (this.chartMode === 'percent' && dVals.length > 0) {
+                        let base = dVals[0] || 1;
+                        yTotal = dVals.map(v => ((v / base) - 1) * 100);
+                        yTotalText = yTotal.map(v => (v > 0 ? '+' : '') + v.toFixed(2) + '%');
+                        totalTitle = '总市值变化趋势 (比例模式 - 累计收益率 %)';
+                    }
+
+                    const totalTrace = {
+                        x: dKeys,
+                        y: yTotal,
+                        mode: 'lines+markers+text',
+                        text: yTotalText,
+                        textposition: 'top center',
+                        type: 'scatter',
+                        name: '总资产(万元)'
+                    };
+                    Plotly.newPlot('totalLineChart', [totalTrace], { title: totalTitle });
+                    
+                    // 3. Asset Line Chart
+                    let assetTraces = [];
+                    // Group by layer -> display_name
+                    const assetNames = [...new Set(data.map(d => d.layer + " - " + d.display_name))];
+                    assetNames.forEach(an => {
+                        let aData = data.filter(d => (d.layer + " - " + d.display_name) === an && !d.before_latest_reset).sort((a,b)=>a.date.localeCompare(b.date));
+                        if (aData.length === 0) return;
+                        
+                        let yAsset = aData.map(d => d.value_cny_wan);
+                        let textAsset = yAsset.map(v => v.toFixed(2));
+                        
+                        if (this.chartMode === 'percent' && yAsset.length > 0) {
+                            let base = yAsset[0] || 1;
+                            yAsset = yAsset.map(v => ((v / base) - 1) * 100);
+                            textAsset = yAsset.map(v => (v > 0 ? '+' : '') + v.toFixed(2) + '%');
+                        }
+
+                        assetTraces.push({
+                            x: aData.map(d => d.date),
+                            y: yAsset,
+                            mode: 'lines+markers+text',
+                            text: textAsset,
+                            textposition: 'top center',
+                            type: 'scatter',
+                            name: an
+                        });
+                    });
+                    
+                    let assetTitle = this.chartMode === 'percent' ? '各项底层资产趋势 (累计收益率 %)' : '各项底层资产趋势 (万元)';
+                    Plotly.newPlot('assetsLineChart', assetTraces, { title: assetTitle });
+                }
+            }
+        });
+    </script>
+</body>
+</html>

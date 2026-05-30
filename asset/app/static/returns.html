@@ -1,0 +1,367 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>当前收益 - Alpha-Lite Tracking</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://cdn.jsdelivr.net/npm/vue@2.6.14/dist/vue.js"></script>
+</head>
+<body class="bg-gray-50 text-gray-800">
+    <div id="app" class="max-w-6xl mx-auto p-6">
+        <div class="flex flex-col md:flex-row md:items-center md:justify-between gap-4 mb-8 border-b pb-4">
+            <div>
+                <h1 class="text-3xl font-bold text-blue-800">股票收益估算</h1>
+                <p class="text-sm text-gray-500 mt-1">默认使用最近一个交易日收盘价；需要实时价时手动点击红色按钮。</p>
+            </div>
+            <div class="flex items-center gap-3">
+                <button @click="loadData(false)" :disabled="loading" class="bg-blue-600 text-white px-4 py-2 rounded font-bold hover:bg-blue-700 disabled:opacity-50">
+                    {{ loading && !loadingLive ? '刷新中...' : '刷新最近收盘价' }}
+                </button>
+                <button @click="loadData(true)" :disabled="loading" class="bg-red-600 text-white px-4 py-2 rounded font-bold hover:bg-red-700 disabled:opacity-50">
+                    {{ loading && loadingLive ? '更新中...' : '更新实时价格' }}
+                </button>
+                <a href="/" class="bg-white border border-gray-300 text-gray-700 px-4 py-2 rounded font-bold hover:bg-gray-100">返回首页</a>
+            </div>
+        </div>
+
+        <div v-if="message" class="mb-4 p-3 rounded border" :class="isError ? 'bg-red-50 border-red-200 text-red-700' : 'bg-blue-50 border-blue-200 text-blue-700'">
+            {{ message }}
+        </div>
+
+        <div class="bg-white rounded-lg shadow p-5 mb-6 border border-gray-100">
+            <div class="flex flex-col md:flex-row md:items-center md:justify-between gap-3 border-b pb-3 mb-4">
+                <div>
+                    <h2 class="text-xl font-semibold text-gray-800">组合与调仓计算</h2>
+                    <p class="text-sm text-gray-500 mt-1">默认组合包含 PDD 和 BTG；保存后会写入本地配置。</p>
+                </div>
+                <div class="flex flex-wrap items-center gap-2">
+                    <select v-model="selectedGroupId" class="p-2 border rounded min-w-48">
+                        <option v-for="group in portfolioGroups" :key="group.id" :value="group.id">{{ group.name }}</option>
+                    </select>
+                    <button @click="addGroup" class="bg-white border border-gray-300 text-gray-700 px-3 py-2 rounded font-bold hover:bg-gray-100">新增组合</button>
+                    <button @click="saveGroups" class="bg-green-600 text-white px-3 py-2 rounded font-bold hover:bg-green-700">保存组合</button>
+                </div>
+            </div>
+
+            <div v-if="selectedGroup" class="grid grid-cols-1 lg:grid-cols-3 gap-5">
+                <div class="space-y-3">
+                    <label class="block text-sm font-medium">组合名称</label>
+                    <input type="text" v-model="selectedGroup.name" class="w-full p-2 border rounded">
+                    <div class="grid grid-cols-2 gap-3">
+                        <div>
+                            <label class="block text-sm font-medium">手续费率 (%)</label>
+                            <input type="number" step="0.001" min="0" v-model.number="rebalanceFeePct" class="w-full p-2 border rounded">
+                        </div>
+                        <div>
+                            <label class="block text-sm font-medium">最低手续费 (CNY)</label>
+                            <input type="number" step="0.01" min="0" v-model.number="rebalanceMinFeeCny" class="w-full p-2 border rounded">
+                        </div>
+                    </div>
+                    <div>
+                        <label class="block text-sm font-medium">添加标的</label>
+                        <select @change="addMember($event.target.value); $event.target.value = ''" class="mt-1 block w-full p-2 border rounded bg-blue-50">
+                            <option value="">选择股票...</option>
+                            <option v-for="item in availableRowsForSelectedGroup" :key="item.asset_code" :value="item.asset_code">
+                                {{ item.asset_code }} - {{ item.asset_name }}
+                            </option>
+                        </select>
+                    </div>
+                    <div class="text-sm bg-gray-50 rounded border p-3">
+                        <div>组合市值：<span class="font-bold text-blue-700">¥{{ formatMoney(selectedGroupTotal) }}</span></div>
+                        <div>目标合计：<span :class="targetPctTotal === 100 ? 'text-green-600' : 'text-orange-600'" class="font-bold">{{ targetPctTotal.toFixed(2) }}%</span></div>
+                    </div>
+                </div>
+
+                <div class="lg:col-span-2 overflow-x-auto">
+                    <table class="min-w-full text-sm text-left border">
+                        <thead class="text-xs text-gray-700 uppercase bg-gray-100">
+                            <tr>
+                                <th class="px-3 py-2">标的</th>
+                                <th class="px-3 py-2 text-right">当前百分比</th>
+                                <th class="px-3 py-2 text-right">目标百分比</th>
+                                <th class="px-3 py-2 text-right">调仓动作</th>
+                                <th class="px-3 py-2 text-right">估算金额</th>
+                                <th class="px-3 py-2 text-center">操作</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <tr v-for="member in selectedGroupRows" :key="member.asset_code" class="border-b hover:bg-gray-50">
+                                <td class="px-3 py-2">
+                                    <div class="font-bold">{{ member.asset_code }}</div>
+                                    <div class="text-xs text-gray-500">{{ member.asset_name }} / {{ member.currency }}</div>
+                                </td>
+                                <td class="px-3 py-2 text-right font-bold">{{ member.current_pct.toFixed(2) }}%</td>
+                                <td class="px-3 py-2 text-right">
+                                    <input type="number" step="0.01" min="0" v-model.number="member.config.target_pct" class="w-24 p-1 border rounded text-right font-bold">
+                                </td>
+                                <td class="px-3 py-2 text-right" :class="member.action === 'BUY' ? 'text-blue-600 font-bold' : member.action === 'SELL' ? 'text-orange-600 font-bold' : 'text-gray-500'">
+                                    {{ member.action === 'HOLD' ? '不操作' : (member.action + ' ' + member.shares.toLocaleString()) }}
+                                </td>
+                                <td class="px-3 py-2 text-right">¥{{ formatMoney(Math.abs(member.trade_value_cny)) }}</td>
+                                <td class="px-3 py-2 text-center">
+                                    <button @click="removeMember(member.asset_code)" class="text-red-500 hover:text-red-700">删除</button>
+                                </td>
+                            </tr>
+                            <tr v-if="selectedGroupRows.length === 0">
+                                <td colspan="6" class="text-center py-4 text-gray-500">这个组合还没有标的。</td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+
+        <div class="grid grid-cols-1 md:grid-cols-4 gap-4 mb-6">
+            <div class="bg-white p-4 rounded-lg shadow-sm border border-gray-100">
+                <div class="text-xs text-gray-500">股票数量</div>
+                <div class="text-2xl font-bold">{{ rows.length }}</div>
+            </div>
+            <div class="bg-white p-4 rounded-lg shadow-sm border border-gray-100">
+                <div class="text-xs text-gray-500">成本市值 CNY</div>
+                <div class="text-2xl font-bold">¥{{ formatMoney(totalCost) }}</div>
+            </div>
+            <div class="bg-white p-4 rounded-lg shadow-sm border border-gray-100">
+                <div class="text-xs text-gray-500">估算市值 CNY</div>
+                <div class="text-2xl font-bold">¥{{ formatMoney(totalCurrent) }}</div>
+            </div>
+            <div class="bg-white p-4 rounded-lg shadow-sm border border-gray-100">
+                <div class="text-xs text-gray-500">估算收益</div>
+                <div class="text-2xl font-bold" :class="totalGain >= 0 ? 'text-green-600' : 'text-red-600'">
+                    {{ totalGain >= 0 ? '+' : '' }}¥{{ formatMoney(totalGain) }}
+                </div>
+                <div class="text-sm" :class="totalGainPct >= 0 ? 'text-green-600' : 'text-red-600'">
+                    {{ totalGainPct >= 0 ? '+' : '' }}{{ totalGainPct.toFixed(2) }}%
+                </div>
+            </div>
+        </div>
+
+        <div class="bg-white rounded-lg shadow overflow-hidden">
+            <div class="overflow-x-auto">
+                <table class="min-w-full text-sm text-left">
+                    <thead class="text-xs text-gray-700 uppercase bg-gray-100">
+                        <tr>
+                            <th class="px-3 py-3">代码 / 名称</th>
+                            <th class="px-3 py-3">市场</th>
+                            <th class="px-3 py-3 text-right">持仓</th>
+                            <th class="px-3 py-3 text-right">成本单价</th>
+                            <th class="px-3 py-3 text-right">估算价</th>
+                            <th class="px-3 py-3 text-right">估算市值 CNY</th>
+                            <th class="px-3 py-3 text-right">估算收益</th>
+                            <th class="px-3 py-3">价格来源</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        <tr v-for="item in sortedRows" :key="item.uid || item.asset_code" class="border-b hover:bg-gray-50">
+                            <td class="px-3 py-3">
+                                <div class="font-bold">{{ item.asset_code }}</div>
+                                <div class="text-xs text-gray-500">{{ item.asset_name }}</div>
+                            </td>
+                            <td class="px-3 py-3">
+                                <div>{{ item.market }}</div>
+                                <div class="text-xs text-gray-500">{{ item.currency }} / FX {{ Number(item.fx_rate || 1).toFixed(4) }}</div>
+                                <div class="text-xs" :class="item.fx_error ? 'text-red-500' : 'text-gray-400'">
+                                    {{ item.fx_error ? 'FX失败' : item.fx_source }}{{ item.fx_as_of ? ' / ' + item.fx_as_of : '' }}
+                                </div>
+                            </td>
+                            <td class="px-3 py-3 text-right">{{ Number(item.quantity || 0).toLocaleString() }}</td>
+                            <td class="px-3 py-3 text-right">
+                                <div>{{ Number(item.cost_price_local || item.price || 0).toFixed(3) }}</div>
+                                <div class="text-xs text-gray-400">{{ item.cost_source === 'trade' ? '交易成本' : '录入价' }}</div>
+                            </td>
+                            <td class="px-3 py-3 text-right font-bold">{{ Number(item.current_price || 0).toFixed(3) }}</td>
+                            <td class="px-3 py-3 text-right font-bold text-blue-600">{{ formatMoney(item.current_value_cny) }}</td>
+                            <td class="px-3 py-3 text-right font-bold" :class="Number(item.gain_cny || 0) >= 0 ? 'text-green-600' : 'text-red-600'">
+                                <div>{{ Number(item.gain_cny || 0) >= 0 ? '+' : '' }}{{ formatMoney(item.gain_cny) }}</div>
+                                <div class="text-xs">{{ Number(item.gain_pct || 0) >= 0 ? '+' : '' }}{{ Number(item.gain_pct || 0).toFixed(2) }}%</div>
+                            </td>
+                            <td class="px-3 py-3">
+                                <span class="px-2 py-1 rounded text-xs font-bold" :class="item.price_error ? 'bg-red-100 text-red-700' : item.price_source && item.price_source.startsWith('fmp') ? 'bg-green-100 text-green-700' : 'bg-gray-100 text-gray-600'">
+                                    {{ item.price_error ? '失败' : item.price_source }}{{ item.price_as_of ? ' / ' + item.price_as_of : '' }}
+                                </span>
+                                <div v-if="item.price_error" class="text-xs text-red-500 mt-1 max-w-xs">{{ item.price_error }}</div>
+                            </td>
+                        </tr>
+                        <tr v-if="!loading && rows.length === 0">
+                            <td colspan="8" class="text-center py-8 text-gray-500">当前没有股票资产。</td>
+                        </tr>
+                        <tr v-if="loading">
+                            <td colspan="8" class="text-center py-8 text-gray-500">正在获取估算价格...</td>
+                        </tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        new Vue({
+            el: '#app',
+            data: {
+                rows: [],
+                portfolioGroups: [],
+                selectedGroupId: '',
+                rebalanceFeePct: 0.03,
+                rebalanceMinFeeCny: 0,
+                loading: false,
+                loadingLive: false,
+                message: '',
+                isError: false
+            },
+            computed: {
+                sortedRows() {
+                    return [...this.rows].sort((a, b) => Number(b.gain_cny || 0) - Number(a.gain_cny || 0));
+                },
+                totalCost() {
+                    return this.rows.reduce((sum, item) => sum + Number(item.cost_value_cny || 0), 0);
+                },
+                totalCurrent() {
+                    return this.rows.reduce((sum, item) => sum + Number(item.current_value_cny || 0), 0);
+                },
+                totalGain() {
+                    return this.totalCurrent - this.totalCost;
+                },
+                totalGainPct() {
+                    return this.totalCost ? (this.totalGain / this.totalCost) * 100 : 0;
+                },
+                selectedGroup() {
+                    return this.portfolioGroups.find(group => group.id === this.selectedGroupId) || this.portfolioGroups[0] || null;
+                },
+                selectedGroupAssets() {
+                    if (!this.selectedGroup) return [];
+                    return this.selectedGroup.members
+                        .map(member => this.rows.find(row => String(row.asset_code || '').toUpperCase() === String(member.asset_code || '').toUpperCase()))
+                        .filter(Boolean);
+                },
+                selectedGroupTotal() {
+                    return this.selectedGroupAssets.reduce((sum, item) => sum + Number(item.current_value_cny || 0), 0);
+                },
+                targetPctTotal() {
+                    if (!this.selectedGroup) return 0;
+                    return this.selectedGroup.members.reduce((sum, member) => sum + Number(member.target_pct || 0), 0);
+                },
+                selectedGroupRows() {
+                    if (!this.selectedGroup) return [];
+                    return this.selectedGroup.members.map(member => {
+                        const code = String(member.asset_code || '').toUpperCase();
+                        const row = this.rows.find(item => String(item.asset_code || '').toUpperCase() === code) || {asset_code: code};
+                        const currentValue = Number(row.current_value_cny || 0);
+                        const targetPct = Number(member.target_pct || 0);
+                        const targetValue = this.selectedGroupTotal * targetPct / 100;
+                        const deltaValue = targetValue - currentValue;
+                        const unitValue = Number(row.current_price || row.price || 0) * Number(row.fx_rate || 1);
+                        const feeRate = Math.max(Number(this.rebalanceFeePct || 0) / 100, 0);
+                        const minFee = Math.max(Number(this.rebalanceMinFeeCny || 0), 0);
+                        let action = 'HOLD';
+                        let shares = 0;
+                        if (unitValue > 0 && Math.abs(deltaValue) >= unitValue) {
+                            if (deltaValue > 0) {
+                                const grossBudget = Math.max(deltaValue - minFee, 0) / (1 + feeRate);
+                                shares = Math.max(Math.floor(grossBudget / unitValue) - 1, 0);
+                                action = shares > 0 ? 'BUY' : 'HOLD';
+                            } else {
+                                shares = Math.min(Math.ceil(Math.abs(deltaValue) / Math.max(unitValue * (1 - feeRate), 0.000001)), Math.floor(Number(row.quantity || 0)));
+                                action = shares > 0 ? 'SELL' : 'HOLD';
+                            }
+                        }
+                        return {
+                            ...row,
+                            asset_code: code,
+                            config: member,
+                            current_pct: this.selectedGroupTotal ? currentValue / this.selectedGroupTotal * 100 : 0,
+                            target_value_cny: targetValue,
+                            delta_value_cny: deltaValue,
+                            action,
+                            shares,
+                            trade_value_cny: shares * unitValue,
+                        };
+                    });
+                },
+                availableRowsForSelectedGroup() {
+                    if (!this.selectedGroup) return this.rows;
+                    const selected = new Set(this.selectedGroup.members.map(member => String(member.asset_code || '').toUpperCase()));
+                    return this.rows.filter(row => !selected.has(String(row.asset_code || '').toUpperCase()));
+                }
+            },
+            mounted() {
+                this.loadGroups();
+                this.loadData(false);
+            },
+            methods: {
+                async loadGroups() {
+                    try {
+                        const res = await fetch('/api/portfolio-groups');
+                        const result = await res.json();
+                        this.portfolioGroups = Array.isArray(result) ? result : [];
+                    } catch (error) {
+                        this.portfolioGroups = [{id: 'default-pdd-btg', name: 'PDD + BTG', members: [{asset_code: 'PDD', target_pct: 50}, {asset_code: 'BTG', target_pct: 50}]}];
+                    }
+                    if (!this.selectedGroupId && this.portfolioGroups.length) this.selectedGroupId = this.portfolioGroups[0].id;
+                },
+                async saveGroups() {
+                    try {
+                        const res = await fetch('/api/portfolio-groups', {
+                            method: 'POST',
+                            headers: {'Content-Type': 'application/json'},
+                            body: JSON.stringify(this.portfolioGroups)
+                        });
+                        const result = await res.json();
+                        if (!res.ok) throw new Error(result.detail || '保存组合失败');
+                        this.portfolioGroups = result.data || this.portfolioGroups;
+                        this.message = '组合已保存';
+                        this.isError = false;
+                    } catch (error) {
+                        this.message = error.message || '保存组合失败';
+                        this.isError = true;
+                    }
+                },
+                addGroup() {
+                    const id = 'group-' + Date.now();
+                    this.portfolioGroups.push({id, name: '新组合', members: []});
+                    this.selectedGroupId = id;
+                },
+                addMember(assetCode) {
+                    if (!this.selectedGroup || !assetCode) return;
+                    const code = String(assetCode).toUpperCase();
+                    if (!this.selectedGroup.members.some(member => String(member.asset_code).toUpperCase() === code)) {
+                        this.selectedGroup.members.push({asset_code: code, target_pct: 0});
+                    }
+                },
+                removeMember(assetCode) {
+                    if (!this.selectedGroup) return;
+                    const code = String(assetCode).toUpperCase();
+                    this.selectedGroup.members = this.selectedGroup.members.filter(member => String(member.asset_code).toUpperCase() !== code);
+                },
+                async loadData(useLive = false) {
+                    this.loading = true;
+                    this.loadingLive = useLive;
+                    this.message = '';
+                    this.isError = false;
+                    try {
+                        const res = await fetch('/api/assets/current-prices' + (useLive ? '?live=true' : ''));
+                        const result = await res.json();
+                        if (!res.ok) {
+                            throw new Error(result.detail || '价格获取失败');
+                        }
+                        this.rows = result;
+                        const failed = this.rows.filter(item => item.price_error).length;
+                        if (failed > 0) {
+                            this.message = `${failed} 个资产未能获取 provider 价格，已保留录入价用于收益测算。`;
+                            this.isError = true;
+                        }
+                    } catch (error) {
+                        this.message = error.message || '网络错误';
+                        this.isError = true;
+                    } finally {
+                        this.loading = false;
+                        this.loadingLive = false;
+                    }
+                },
+                formatMoney(value) {
+                    return Number(value || 0).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2});
+                }
+            }
+        });
+    </script>
+</body>
+</html>

@@ -1,0 +1,6 @@
+token/
+.env
+.venv/
+asset/.venv/
+__pycache__/
+*.py[cod]
