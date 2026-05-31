@@ -1,5 +1,6 @@
 token/
 .env
+runtime_settings.json
 .venv/
 asset/.venv/
 __pycache__/

@@ -13,8 +13,9 @@ import time
 import json
 import shutil
 import threading
+import os
 
-from config import ONEDRIVE_DIR, REPORT_PATH
+from config import ONEDRIVE_DIR, REPORT_PATH, RUNTIME_SETTINGS_PATH, load_runtime_settings, save_runtime_settings
 from domain.analyzer import AssetAnalyzer
 from storage.historical_prices import HistoricalPriceStore
 from storage.manager import StorageManager
@@ -143,6 +144,11 @@ class RuntimeModeUpdate(BaseModel):
     reset_debug: bool = False
 
 
+class RuntimeStorageUpdate(BaseModel):
+    live_base_dir: str
+    clone_current: bool = True
+
+
 def _data_file_paths(manager: StorageManager) -> List[Path]:
     return [
         manager.config_path,
@@ -169,6 +175,13 @@ def _default_debug_base_dir(live_base_dir: Path) -> Path:
     return live_base_dir.parent / f"{live_base_dir.name}_debug"
 
 
+def _normalize_data_dir(path_value: str | Path) -> Path:
+    path_text = str(path_value or "").strip().strip('"').strip("'")
+    if not path_text:
+        raise HTTPException(status_code=400, detail="data directory cannot be empty")
+    return Path(path_text).expanduser().resolve()
+
+
 def _sync_provider_registry(cache_path: Path) -> None:
     registry._price_providers.clear()
     registry._fx_providers.clear()
@@ -187,8 +200,8 @@ def _sync_provider_historical_store() -> None:
 def configure_runtime_storage(live_base_dir: str | Path, debug_base_dir: Optional[str | Path] = None) -> None:
     global storage_mgr, asset_analyzer, _live_storage_mgr, _debug_storage_mgr, _active_data_mode
 
-    live_path = Path(live_base_dir)
-    debug_path = Path(debug_base_dir) if debug_base_dir else _default_debug_base_dir(live_path)
+    live_path = _normalize_data_dir(live_base_dir)
+    debug_path = _normalize_data_dir(debug_base_dir) if debug_base_dir else _default_debug_base_dir(live_path)
     _live_storage_mgr = StorageManager(live_path)
     _debug_storage_mgr = StorageManager(debug_path)
     initial_mode = _load_persisted_runtime_mode(live_path)
@@ -251,12 +264,33 @@ def _set_active_data_mode(mode: str) -> None:
 
 def _runtime_mode_payload() -> Dict[str, object]:
     _ensure_runtime_storage_state()
+    settings = load_runtime_settings()
     return {
         "mode": _active_data_mode,
         "live_base_dir": str(_live_storage_mgr.base_dir),
         "debug_base_dir": str(_debug_storage_mgr.base_dir),
         "debug_has_seed_data": _debug_has_seed_data(),
+        "persisted_data_dir": str(settings.get("data_dir") or ""),
+        "settings_path": str(RUNTIME_SETTINGS_PATH),
+        "env_data_dir": os.getenv("ONEDRIVE_DIR", ""),
     }
+
+
+def _switch_live_storage_dir(new_live_dir: Path, clone_current: bool) -> None:
+    _ensure_runtime_storage_state()
+    old_live_mgr = _live_storage_mgr
+    new_live_dir.mkdir(parents=True, exist_ok=True)
+    if clone_current and old_live_mgr is not None and old_live_mgr.base_dir.resolve() != new_live_dir.resolve():
+        new_live_mgr = StorageManager(new_live_dir)
+        for source_path, target_path in zip(_data_file_paths(old_live_mgr), _data_file_paths(new_live_mgr)):
+            if source_path.exists():
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source_path, target_path)
+    settings = load_runtime_settings()
+    settings["data_dir"] = str(new_live_dir)
+    settings["updated_at"] = datetime.now().isoformat(timespec="seconds")
+    save_runtime_settings(settings)
+    configure_runtime_storage(new_live_dir)
 
 
 @app.get("/api/runtime-mode")
@@ -274,6 +308,13 @@ def update_runtime_mode(payload: RuntimeModeUpdate):
     if payload.reset_debug or (normalized_mode == "debug" and payload.clone_live and not _debug_has_seed_data()):
         _clone_live_data_to_debug()
     _set_active_data_mode(normalized_mode)
+    return {"status": "success", "data": _runtime_mode_payload()}
+
+
+@app.post("/api/runtime-storage")
+def update_runtime_storage(payload: RuntimeStorageUpdate):
+    new_live_dir = _normalize_data_dir(payload.live_base_dir)
+    _switch_live_storage_dir(new_live_dir, payload.clone_current)
     return {"status": "success", "data": _runtime_mode_payload()}
 
 

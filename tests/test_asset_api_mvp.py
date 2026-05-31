@@ -502,6 +502,42 @@ class AssetApiMvpTests(unittest.TestCase):
         self.assertEqual(Path(mode_after_restart["data"]["live_base_dir"]), self.storage.base_dir)
         self.assertEqual(Path(mode_after_restart["data"]["debug_base_dir"]), debug_path)
 
+    def test_runtime_storage_update_persists_path_and_clones_live_data(self):
+        settings = {}
+        orig_load_runtime_settings = api.load_runtime_settings
+        orig_save_runtime_settings = api.save_runtime_settings
+        api.load_runtime_settings = lambda: dict(settings)
+        api.save_runtime_settings = lambda payload: settings.update(payload)
+
+        try:
+            api.add_trade(api.TradeEntry(
+                trade_date="2026-05-30",
+                asset_code="PDD",
+                asset_name="PDD",
+                market="美股",
+                currency="USD",
+                side="BUY",
+                quantity=1,
+                price=100,
+                note="live trade",
+            ))
+
+            new_live_dir = Path(self._tmp.name) / "custom_data"
+            response = api.update_runtime_storage(api.RuntimeStorageUpdate(
+                live_base_dir=str(new_live_dir),
+                clone_current=True,
+            ))
+
+            self.assertEqual(response["status"], "success")
+            self.assertEqual(response["data"]["mode"], "live")
+            self.assertEqual(Path(response["data"]["live_base_dir"]), new_live_dir.resolve())
+            self.assertEqual(settings["data_dir"], str(new_live_dir.resolve()))
+            self.assertTrue((new_live_dir / "trades.csv").exists())
+            self.assertEqual(api.get_trades()[0]["asset_code"], "PDD")
+        finally:
+            api.load_runtime_settings = orig_load_runtime_settings
+            api.save_runtime_settings = orig_save_runtime_settings
+
     def test_rebalance_save_execute_in_debug_does_not_touch_live_files(self):
         debug_path = Path(self._tmp.name) / "debug"
 
