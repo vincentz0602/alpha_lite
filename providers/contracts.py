@@ -60,6 +60,15 @@ class DataRequest:
 
 
 @dataclass(frozen=True)
+class PriceQuery:
+    symbol: str
+    market: Market = Market.UNKNOWN
+    asset_type: AssetType = AssetType.UNKNOWN
+    as_of: Optional[date] = None
+    currency_hint: Optional[str] = None
+
+
+@dataclass(frozen=True)
 class ProviderCapability:
     category: DataCategory
     markets: Sequence[Market] = field(default_factory=lambda: (Market.GLOBAL,))
@@ -123,6 +132,25 @@ def normalize_market(value: Optional[str]) -> Market:
         "MANUAL": Market.MANUAL,
     }
     return mapping.get(normalized, Market.UNKNOWN)
+
+
+def infer_market_from_symbol(symbol: Optional[str]) -> Market:
+    value = str(symbol or "").strip().upper()
+    if not value:
+        return Market.UNKNOWN
+    if value.endswith(".HK"):
+        return Market.HK
+    digits = "".join(ch for ch in value.replace("HK", "") if ch.isdigit())
+    if value.isdigit() and len(value) == 6:
+        if value.startswith("6") or value.startswith("0") or value.startswith("3"):
+            return Market.CN_A
+    if value.isdigit() and 4 <= len(value) <= 5:
+        return Market.HK
+    if digits and value.endswith("HK") and 4 <= len(digits) <= 5:
+        return Market.HK
+    if value.replace("-", "").replace(".", "").isalpha():
+        return Market.US
+    return Market.UNKNOWN
 
 
 def infer_asset_type(symbol: Optional[str], market: Market = Market.UNKNOWN) -> AssetType:

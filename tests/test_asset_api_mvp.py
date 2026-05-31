@@ -1,6 +1,7 @@
 import sys
 import tempfile
 import unittest
+from datetime import date
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,6 +32,7 @@ class AssetApiMvpTests(unittest.TestCase):
         self._orig_latest_asset_price = api._latest_asset_price
         self._orig_latest_asset_fx = api._latest_asset_fx
         self._orig_registry_fetch = api.registry.fetch
+        self._orig_registry_get_latest_price = api.registry.get_latest_price
 
         api._fetch_fx_rate = lambda currency, target_currency, as_of=None: {
             "ok": True,
@@ -47,6 +49,7 @@ class AssetApiMvpTests(unittest.TestCase):
         api._latest_asset_price = self._orig_latest_asset_price
         api._latest_asset_fx = self._orig_latest_asset_fx
         api.registry.fetch = self._orig_registry_fetch
+        api.registry.get_latest_price = self._orig_registry_get_latest_price
         api._provider_cache.clear()
         api._live_storage_mgr = None
         api._debug_storage_mgr = None
@@ -131,10 +134,63 @@ class AssetApiMvpTests(unittest.TestCase):
         self.assertTrue(cached.ok)
         self.assertEqual(cached.source, "fmp")
 
+        fx_key = (
+            "FX", None, "GLOBAL", "FX", "USD", "CNY", "2026-05-30",
+            ("rate",), (("rate_kind", "previous_close"),), ("fmp",),
+        )
+        api._set_provider_cache(fx_key, ProviderResult.success("fmp", 6.7657, raw={"date": "2026-05-29"}))
+        api._provider_cache.clear()
+        cached_fx = api._get_provider_cache(fx_key)
+        self.assertIsNotNone(cached_fx)
+        self.assertEqual(cached_fx.data, 6.7657)
+        disk_text_before_live = self.storage.provider_cache_path.read_text(encoding="utf-8")
+
+        api._set_provider_cache(previous_close_key, ProviderResult.failure("fmp", "temporary failure"))
+        disk_text_after_failure = self.storage.provider_cache_path.read_text(encoding="utf-8")
+        self.assertEqual(disk_text_before_live, disk_text_after_failure)
+
         api._set_provider_cache(live_key, result)
         disk_text_after = self.storage.provider_cache_path.read_text(encoding="utf-8")
-        self.assertEqual(disk_text_before, disk_text_after)
+        self.assertEqual(disk_text_before_live, disk_text_after)
         self.assertNotIn('"live"', disk_text_after)
+
+    def test_clear_cache_preserves_historical_prices(self):
+        self.storage.historical_prices_path.write_text("symbol,market,trade_date,price_kind,price\nPDD,US,2026-05-30,close,100\n", encoding="utf-8")
+        self.storage.provider_cache_path.write_text("cache_id\n1\n", encoding="utf-8")
+
+        response = api.clear_cache()
+
+        self.assertTrue(self.storage.historical_prices_path.exists())
+        self.assertFalse(self.storage.provider_cache_path.exists())
+        self.assertTrue(response["historical_prices_preserved"])
+
+    def test_historical_build_progress_writes_latest_close(self):
+        api.add_or_update_asset(api.AssetEntry(
+            layer="第三层",
+            asset_type="单只股票 (Stock)",
+            asset_code="PDD",
+            asset_name="PDD",
+            market="美股",
+            currency="USD",
+            quantity=1,
+            price=100,
+            fx_rate=7.2,
+            record_date="2026-05-30",
+        ))
+
+        def fake_get_latest_price(symbol, **kwargs):
+            return ProviderResult.success("fmp", 101.5, as_of=date.today(), raw={"date": date.today().isoformat()})
+
+        api.registry.get_latest_price = fake_get_latest_price
+        api._build_historical_prices_for_manager(self.storage)
+
+        progress = api._historical_price_store.progress.to_dict()
+        self.assertEqual(progress["total_items"], 1)
+        self.assertEqual(progress["completed_items"], 1)
+        self.assertEqual(progress["failed_items"], 0)
+        self.assertEqual(progress["percent"], 100.0)
+        self.assertTrue(self.storage.historical_prices_path.exists())
+        self.assertIn("PDD", self.storage.historical_prices_path.read_text(encoding="utf-8"))
 
     def test_rebalance_save_execute_and_undo_restores_plan_state(self):
         api.update_portfolio_groups([

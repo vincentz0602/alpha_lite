@@ -1,6 +1,6 @@
 from fastapi import FastAPI, HTTPException
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel
 from typing import Dict, List, Optional
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -12,9 +12,11 @@ import math
 import time
 import json
 import shutil
+import threading
 
 from config import ONEDRIVE_DIR, REPORT_PATH
 from domain.analyzer import AssetAnalyzer
+from storage.historical_prices import HistoricalPriceStore
 from storage.manager import StorageManager
 from providers.bootstrap import register_standard_providers
 from providers.contracts import AssetType, DataCategory, DataRequest, Market, ProviderResult, normalize_market
@@ -38,6 +40,9 @@ asset_analyzer: AssetAnalyzer = None
 _live_storage_mgr: Optional[StorageManager] = None
 _debug_storage_mgr: Optional[StorageManager] = None
 _active_data_mode = "live"
+_historical_price_store: Optional[HistoricalPriceStore] = None
+_historical_build_thread: Optional[threading.Thread] = None
+_historical_build_lock = threading.Lock()
 
 
 def _runtime_mode_state_path(live_base_dir: Path) -> Path:
@@ -172,6 +177,13 @@ def _sync_provider_registry(cache_path: Path) -> None:
     register_standard_providers(REPORT_PATH, cache_path, target_registry=registry)
 
 
+def _sync_provider_historical_store() -> None:
+    global _historical_price_store
+    if storage_mgr is not None:
+        _historical_price_store = HistoricalPriceStore(storage_mgr.historical_prices_path)
+        registry.use_historical_price_store(_historical_price_store)
+
+
 def configure_runtime_storage(live_base_dir: str | Path, debug_base_dir: Optional[str | Path] = None) -> None:
     global storage_mgr, asset_analyzer, _live_storage_mgr, _debug_storage_mgr, _active_data_mode
 
@@ -185,6 +197,7 @@ def configure_runtime_storage(live_base_dir: str | Path, debug_base_dir: Optiona
     _active_data_mode = initial_mode
     _provider_cache.clear()
     _sync_provider_registry(storage_mgr.cached_prices_path)
+    _sync_provider_historical_store()
 
 
 def _ensure_runtime_storage_state() -> None:
@@ -233,6 +246,7 @@ def _set_active_data_mode(mode: str) -> None:
     _persist_runtime_mode(_live_storage_mgr.base_dir, normalized_mode)
     _provider_cache.clear()
     _sync_provider_registry(storage_mgr.cached_prices_path)
+    _sync_provider_historical_store()
 
 
 def _runtime_mode_payload() -> Dict[str, object]:
@@ -310,11 +324,11 @@ def update_portfolio_groups(groups: List[PortfolioGroup]):
 def clear_cache():
     _provider_cache.clear()
     deleted = []
-    for path in [storage_mgr.cached_prices_path, storage_mgr.historical_prices_path, storage_mgr.historical_fx_path, storage_mgr.provider_cache_path]:
+    for path in [storage_mgr.cached_prices_path, storage_mgr.historical_fx_path, storage_mgr.provider_cache_path]:
         if path.exists():
             path.unlink()
             deleted.append(path.name)
-    return {"status": "success", "deleted": deleted, "memory_cache_cleared": True}
+    return {"status": "success", "deleted": deleted, "memory_cache_cleared": True, "historical_prices_preserved": True}
 
 
 @app.get("/api/trades")
@@ -632,8 +646,9 @@ def get_current_prices(live: bool = False):
                     fx_debug_status = "历史 FX 回退"
                     fx_debug_detail = str((fx_result.get("raw") or {}).get("fallback_reason") or "provider 不可用，改用最近已保存 FX")
                 else:
-                    fx_debug_status = "当日 FX"
-                    fx_debug_detail = f"{fx_source} {asset.get('fx_as_of') or date.today().isoformat()}"
+                    fx_as_of = str(asset.get("fx_as_of") or date.today().isoformat())
+                    fx_debug_status = "当日 FX" if fx_as_of == date.today().isoformat() else "最近收盘 FX"
+                    fx_debug_detail = f"{fx_source} {fx_as_of}"
             else:
                 fx_rate = recorded_fx_rate or 1.0
                 fx_source = "recorded_close"
@@ -748,6 +763,93 @@ def _fetch_ah_return_prices(assets: List[Dict[str, object]]):
     results = _fetch_market_price_requests(assets, {Market.CN_A}, CN_A_CLOSE_PRICE_SOURCES, PROVIDER_CACHE_TTL_SECONDS)
     results.update(_fetch_market_price_requests(assets, {Market.HK}, HK_CLOSE_PRICE_SOURCES, PROVIDER_CACHE_TTL_SECONDS))
     return results
+
+
+def _historical_price_progress_payload() -> Dict[str, object]:
+    _ensure_runtime_storage_state()
+    store = _historical_price_store or HistoricalPriceStore(storage_mgr.historical_prices_path)
+    path = storage_mgr.historical_prices_path
+    rows = 0
+    if path.exists():
+        try:
+            rows = max(sum(1 for _ in path.open("r", encoding="utf-8-sig")) - 1, 0)
+        except OSError:
+            rows = 0
+    running = _historical_build_thread is not None and _historical_build_thread.is_alive()
+    return {
+        **store.progress.to_dict(),
+        "running": running,
+        "exists": path.exists(),
+        "rows": rows,
+        "path": str(path),
+        "mode": _active_data_mode,
+    }
+
+
+def _historical_price_assets() -> List[Dict[str, object]]:
+    default_columns = ["date", "asset_code", "asset_name", "market", "currency", "asset_type", "quantity", "price", "fx_rate"]
+    df = storage_mgr._read_csv_safe(storage_mgr.valuations_path, default_columns)
+    if df.empty:
+        return []
+    if "date" in df.columns:
+        df = df.sort_values("date", kind="mergesort")
+    df = df.drop_duplicates(subset=["asset_code"], keep="last").fillna("")
+    return [row for row in df.to_dict(orient="records") if _is_stock_asset(row)]
+
+
+def _build_historical_prices_for_manager(manager: StorageManager) -> None:
+    global storage_mgr, _historical_price_store
+
+    store = HistoricalPriceStore(manager.historical_prices_path)
+    _historical_price_store = store
+    registry.use_historical_price_store(store)
+    previous_storage = storage_mgr
+    storage_mgr = manager
+    try:
+        assets = _historical_price_assets()
+        store.start_progress(len(assets))
+        for asset in assets:
+            symbol = str(asset.get("asset_code", "")).strip().upper()
+            market = normalize_market(str(asset.get("market", "")))
+            currency = str(asset.get("currency", "") or "").strip().upper() or None
+            if not symbol or market not in {Market.US, Market.CN_A, Market.HK}:
+                store.advance_progress(symbol=symbol, market=market.value if isinstance(market, Market) else str(market), failed=True)
+                continue
+            result = registry.get_latest_price(
+                symbol,
+                market=market,
+                asset_type=AssetType.EQUITY,
+                as_of=date.today(),
+                mode="close",
+                allow_stale_days=30,
+                currency_hint=currency,
+            )
+            if result.ok:
+                store.upsert_result(symbol, market, date.today(), "close", result)
+            store.advance_progress(symbol=symbol, market=market.value, failed=not result.ok)
+    finally:
+        storage_mgr = previous_storage
+        if storage_mgr is manager:
+            _historical_price_store = store
+
+
+@app.get("/api/provider/historical-progress")
+def get_provider_historical_progress():
+    return {"status": "success", "data": _historical_price_progress_payload()}
+
+
+@app.post("/api/provider/historical-build")
+def start_provider_historical_build():
+    global _historical_build_thread
+
+    _ensure_runtime_storage_state()
+    with _historical_build_lock:
+        if _historical_build_thread is not None and _historical_build_thread.is_alive():
+            return {"status": "success", "data": _historical_price_progress_payload(), "message": "historical build already running"}
+        manager = storage_mgr
+        _historical_build_thread = threading.Thread(target=_build_historical_prices_for_manager, args=(manager,), daemon=True)
+        _historical_build_thread.start()
+    return {"status": "success", "data": _historical_price_progress_payload()}
 
 def _fetch_market_price_requests(assets: List[Dict[str, object]], markets: set, allowed_provider_ids: set, cache_ttl_seconds: int):
     requests = {}
@@ -1071,8 +1173,17 @@ def _json_dumps(value: object) -> str:
 
 
 def _json_loads(value: object, default: object):
-    if value is None or value == "":
+    if value is None:
         return default
+    try:
+        if pd.isna(value):
+            return default
+    except (TypeError, ValueError):
+        pass
+    if value == "":
+        return default
+    if not isinstance(value, str):
+        return value
     try:
         return json.loads(value)
     except (TypeError, json.JSONDecodeError):
@@ -1121,16 +1232,20 @@ def _read_provider_cache_file(cache_key: tuple, ttl_seconds: int) -> Optional[Pr
     if matches.empty:
         return None
     matches = matches.sort_values("request_seq", kind="mergesort")
-    row = matches.iloc[-1].to_dict()
-    requested_at = str(row.get("requested_at") or "").strip()
-    if requested_at:
-        try:
-            fetched_at = datetime.fromisoformat(requested_at)
-            if (datetime.now() - fetched_at).total_seconds() > ttl_seconds:
-                return None
-        except ValueError:
-            return None
-    return _provider_result_from_cache_row(row)
+    for _, match in matches.iloc[::-1].iterrows():
+        row = match.to_dict()
+        if str(row.get("ok", "")).strip().lower() not in {"1", "true", "yes"}:
+            continue
+        requested_at = str(row.get("requested_at") or "").strip()
+        if requested_at:
+            try:
+                fetched_at = datetime.fromisoformat(requested_at)
+                if (datetime.now() - fetched_at).total_seconds() > ttl_seconds:
+                    continue
+            except ValueError:
+                continue
+        return _provider_result_from_cache_row(row)
+    return None
 
 
 def _append_provider_cache_file(cache_key: tuple, result: ProviderResult) -> None:
@@ -1177,6 +1292,8 @@ def _get_provider_cache(cache_key: tuple, ttl_seconds: int = PROVIDER_CACHE_TTL_
 
 def _set_provider_cache(cache_key: tuple, result) -> None:
     if not _should_cache_provider_result(cache_key):
+        return
+    if not getattr(result, "ok", False):
         return
     _provider_cache[cache_key] = (time.time(), result)
     _append_provider_cache_file(cache_key, result)
@@ -2593,4 +2710,8 @@ def get_index():
 def get_returns():
     with open(static_dir / "returns.html", "r", encoding="utf-8") as f:
         return f.read()
+
+@app.get("/favicon.ico", include_in_schema=False)
+def get_favicon():
+    return FileResponse(static_dir / "favicon.svg", media_type="image/svg+xml")
 
