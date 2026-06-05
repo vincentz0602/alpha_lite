@@ -10,7 +10,7 @@ This document defines how Alpha Lite records buy/sell operations and computes av
 
 ## Storage Schema
 
-File: `asset/storage/manager.py` -> `trades.csv`
+File: `storage/manager.py` -> `trades.csv`
 
 Columns:
 

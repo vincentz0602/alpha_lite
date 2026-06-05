@@ -91,6 +91,9 @@
                 <li class="mr-2">
                     <a href="/returns" class="inline-block p-4 border-b-2 border-transparent rounded-t-lg hover:text-gray-600 hover:border-gray-300">💹 当前收益</a>
                 </li>
+                <li class="mr-2">
+                    <a href="/agents" class="inline-block p-4 border-b-2 border-transparent rounded-t-lg hover:text-gray-600 hover:border-gray-300">🧠 Agent 页面</a>
+                </li>
             </ul>
         </div>
 
@@ -1193,7 +1196,7 @@
                     return this.portfolioGroups.find(group => group.id === this.rebalanceForm.group_id) || this.portfolioGroups[0] || null;
                 },
                 selectedGroupTotal() {
-                    return this.selectedGroupRows.reduce((sum, member) => sum + Number(member.current_value_local || 0), 0);
+                    return this.selectedGroupRows.reduce((sum, member) => sum + Number(member.current_value_cny || 0), 0);
                 },
                 groupTargetPctTotal() {
                     return this.selectedGroupRows.reduce((sum, member) => sum + Number(member.target_pct || 0), 0);
@@ -1203,24 +1206,33 @@
                     const rows = this.selectedGroup.members.map(member => {
                         const code = String(member.asset_code || '').toUpperCase();
                         const asset = this.tradeSelectableAssets.find(item => String(item.asset_code || '').toUpperCase() === code) || {};
+                        const tradeItem = this.tradeSummary.find(item => String(item.asset_code || '').toUpperCase() === code) || {};
+                        const currency = String(asset.currency || 'CNY').toUpperCase();
+                        const fxRate = currency === 'USD' ? Number(this.globalUsd || 7.23)
+                                     : currency === 'HKD' ? Number(this.globalHkd || 0.92)
+                                     : 1;
                         const currentQuantity = this.readRebalanceOverride(code, 'current_quantity', asset.position_qty ?? asset.quantity ?? 0);
-                        const currentPrice = this.readRebalanceOverride(code, 'current_price', asset.current_price ?? asset.price ?? 0);
-                        const currentValue = currentQuantity * currentPrice;
+                        const priceFallback = asset.current_price || asset.price || tradeItem.avg_cost_local || 0;
+                        const currentPrice = this.readRebalanceOverride(code, 'current_price', priceFallback);
+                        const currentValueLocal = currentQuantity * currentPrice;
+                        const currentValueCny = currentValueLocal * fxRate;
                         return {
                             asset_code: code,
                             asset_name: asset.asset_name || '',
-                            currency: String(asset.currency || 'CNY').toUpperCase(),
+                            currency: currency,
+                            fx_rate: fxRate,
                             current_quantity: currentQuantity,
                             current_price: currentPrice,
-                            current_value_local: currentValue,
+                            current_value_local: currentValueLocal,
+                            current_value_cny: currentValueCny,
                             target_pct: Number(member.target_pct || 0),
                             config: member,
                         };
                     });
-                    const total = rows.reduce((sum, row) => sum + Number(row.current_value_local || 0), 0);
+                    const totalCny = rows.reduce((sum, row) => sum + Number(row.current_value_cny || 0), 0);
                     return rows.map(row => ({
                         ...row,
-                        current_pct: total > 0 ? (Number(row.current_value_local || 0) / total) * 100 : 0,
+                        current_pct: totalCny > 0 ? (Number(row.current_value_cny || 0) / totalCny) * 100 : 0,
                     }));
                 },
                 rebalanceTargetOverflow() {
@@ -1645,7 +1657,7 @@
                 },
                 async switchToRebalances() {
                     this.currentTab = 'rebalances';
-                    await Promise.all([this.loadPortfolioGroups(), this.loadRebalances()]);
+                    await Promise.all([this.loadPortfolioGroups(), this.loadRebalances(), this.loadTradeData()]);
                 },
                 async switchToPerformance() {
                     this.currentTab = 'performance';
@@ -1682,7 +1694,13 @@
                         return Number(fallback || 0);
                     }
                     const normalized = Number(candidate);
-                    return Number.isFinite(normalized) ? normalized : Number(fallback || 0);
+                    if (!Number.isFinite(normalized)) {
+                        return Number(fallback || 0);
+                    }
+                    if (field === 'current_price' && normalized <= 0) {
+                        return Number(fallback || 0);
+                    }
+                    return normalized;
                 },
                 setRebalanceOverride(assetCode, field, value) {
                     const code = String(assetCode || '').trim().toUpperCase();
@@ -1729,8 +1747,8 @@
                             asset_code: code,
                             asset_name: row.asset_name || order.asset_name,
                             currency: row.currency || order.currency || 'CNY',
-                            current_price: Number(row.current_price ?? order.current_price ?? 0),
-                            current_quantity: Number(row.current_quantity ?? order.current_quantity ?? 0),
+                            current_price: Number(row.current_price) || Number(order.current_price) || 0,
+                            current_quantity: Number(row.current_quantity) || Number(order.current_quantity) || 0,
                             target_weight_pct: Number(row.target_pct ?? (Number(order.target_weight || 0) * 100)),
                         };
                     });

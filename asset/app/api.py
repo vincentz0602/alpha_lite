@@ -2,7 +2,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, time as dt_time, timedelta
 from zoneinfo import ZoneInfo
@@ -19,6 +19,7 @@ from config import ONEDRIVE_DIR, REPORT_PATH, RUNTIME_SETTINGS_PATH, load_runtim
 from domain.analyzer import AssetAnalyzer
 from storage.historical_prices import HistoricalPriceStore
 from storage.manager import StorageManager
+from agents.app.api import configure_agent_api, router as agent_router
 from providers.bootstrap import register_standard_providers
 from providers.contracts import AssetType, DataCategory, DataRequest, Market, ProviderResult, normalize_market
 from providers.registry import registry
@@ -161,6 +162,11 @@ def _data_file_paths(manager: StorageManager) -> List[Path]:
         manager.cashflows_path,
         manager.cached_prices_path,
         manager.provider_cache_path,
+        manager.provider_prices_us_path,
+        manager.provider_financial_metrics_us_path,
+        manager.provider_line_items_us_path,
+        manager.provider_company_facts_us_path,
+        manager.agent_runs_path,
         manager.portfolio_groups_path,
         manager.asset_visibility_path,
         manager.rebalance_events_path,
@@ -1370,6 +1376,327 @@ def _fetch_asset_close(asset_code: str, market: str, currency: str, as_of: date)
     return {"ok": False, "price": None, "source": result.source, "date": "", "error": result.error or "provider price unavailable"}
 
 
+def _parse_iso_date_param(value: str, field_name: str) -> date:
+    try:
+        return date.fromisoformat(str(value or "").strip())
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=f"{field_name} must be YYYY-MM-DD") from error
+
+
+def _normalize_saved_price_bar_row(row: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "ticker": str(row.get("symbol") or "").upper(),
+        "open": _to_float(row.get("open")),
+        "close": _to_float(row.get("close")),
+        "high": _to_float(row.get("high")),
+        "low": _to_float(row.get("low")),
+        "volume": int(_to_float(row.get("volume"))),
+        "time": str(row.get("date") or ""),
+        "provider_id": str(row.get("provider_id") or "storage"),
+        "market": str(row.get("market") or "US"),
+        "period_type": str(row.get("period_type") or "daily"),
+    }
+
+
+def _saved_provider_price_bars(symbol: str, start_date: date, end_date: date) -> List[Dict[str, Any]]:
+    df = storage_mgr.load_provider_prices_us(symbol)
+    if df.empty:
+        return []
+    work = df.copy()
+    work["date"] = work["date"].astype(str)
+    matches = work[(work["date"] >= start_date.isoformat()) & (work["date"] <= end_date.isoformat())].sort_values("date", kind="mergesort")
+    if matches.empty:
+        return []
+    return [_normalize_saved_price_bar_row(row) for row in matches.to_dict(orient="records")]
+
+
+def _has_saved_price_bar_coverage(rows: List[Dict[str, Any]], start_date: date, end_date: date) -> bool:
+    if not rows:
+        return False
+    dates = sorted(str(row.get("time") or "") for row in rows if row.get("time"))
+    if not dates:
+        return False
+    return dates[0] <= start_date.isoformat() and dates[-1] >= end_date.isoformat()
+
+
+def _persist_provider_price_bars(symbol: str, rows: List[Dict[str, Any]], provider_id: str) -> None:
+    storage_mgr.save_provider_prices_us([
+        {
+            "symbol": symbol,
+            "ticker": symbol,
+            "date": row.get("time") or row.get("date"),
+            "time": row.get("time") or row.get("date"),
+            "open": row.get("open"),
+            "high": row.get("high"),
+            "low": row.get("low"),
+            "close": row.get("close"),
+            "volume": row.get("volume"),
+            "provider_id": provider_id,
+            "market": "US",
+            "period_type": "daily",
+        }
+        for row in rows
+    ])
+
+
+def _fetch_provider_price_bars(symbol: str, start_date: date, end_date: date) -> Dict[str, Any]:
+    saved_rows = _saved_provider_price_bars(symbol, start_date, end_date)
+    if _has_saved_price_bar_coverage(saved_rows, start_date, end_date):
+        return {"rows": saved_rows, "source": "local", "saved": True}
+
+    request = DataRequest(
+        category=DataCategory.PRICE_BARS,
+        symbol=symbol,
+        market=Market.US,
+        asset_type=AssetType.EQUITY,
+        currency="USD",
+        as_of=end_date,
+        params={"start_date": start_date.isoformat(), "end_date": end_date.isoformat()},
+    )
+    cache_key = _provider_cache_key(request, US_CLOSE_PRICE_SOURCES)
+    cached_result = _get_provider_cache(cache_key, 86400)
+    result = cached_result if cached_result is not None else registry.fetch(request, allowed_provider_ids=US_CLOSE_PRICE_SOURCES)
+    if cached_result is None:
+        _set_provider_cache(cache_key, result)
+    if not result.ok:
+        if saved_rows:
+            return {"rows": saved_rows, "source": "local-stale", "saved": True, "warning": result.error or "provider price bars unavailable"}
+        raise HTTPException(status_code=400, detail=result.error or "provider price bars unavailable")
+
+    rows = list(result.data or []) if isinstance(result.data, list) else []
+    if rows:
+        _persist_provider_price_bars(symbol, rows, result.source)
+    refreshed_rows = _saved_provider_price_bars(symbol, start_date, end_date)
+    return {"rows": refreshed_rows or rows, "source": result.source, "saved": True}
+
+
+def _saved_provider_financial_metrics(symbol: str, end_date: date, period: str, limit: int) -> List[Dict[str, Any]]:
+    rows = storage_mgr.load_provider_financial_metrics_us(symbol=symbol, period=period)
+    filtered = [row for row in rows if str(row.get("report_period") or "") <= end_date.isoformat()]
+    filtered.sort(key=lambda row: str(row.get("report_period") or ""), reverse=True)
+    return filtered[: max(int(limit or 1), 1)]
+
+
+def _fetch_provider_financial_metrics(symbol: str, end_date: date, period: str, limit: int) -> Dict[str, Any]:
+    normalized_period = str(period or "annual").strip().lower()
+    normalized_limit = max(int(limit or 1), 1)
+    saved_rows = _saved_provider_financial_metrics(symbol, end_date, normalized_period, normalized_limit)
+    if len(saved_rows) >= normalized_limit:
+        return {"rows": saved_rows, "source": "local", "saved": True}
+
+    request = DataRequest(
+        category=DataCategory.FINANCIAL_METRICS,
+        symbol=symbol,
+        market=Market.US,
+        asset_type=AssetType.EQUITY,
+        currency="USD",
+        as_of=end_date,
+        period=normalized_period,
+        limit=normalized_limit,
+    )
+    cache_key = _provider_cache_key(request, US_CLOSE_PRICE_SOURCES)
+    cached_result = _get_provider_cache(cache_key, 86400)
+    result = cached_result if cached_result is not None else registry.fetch(request, allowed_provider_ids=US_CLOSE_PRICE_SOURCES)
+    if cached_result is None:
+        _set_provider_cache(cache_key, result)
+    if not result.ok:
+        if saved_rows:
+            return {"rows": saved_rows, "source": "local-stale", "saved": True, "warning": result.error or "provider financial metrics unavailable"}
+        raise HTTPException(status_code=400, detail=result.error or "provider financial metrics unavailable")
+
+    rows = list(result.data or []) if isinstance(result.data, list) else []
+    if rows:
+        storage_mgr.save_provider_financial_metrics_us(rows)
+    refreshed_rows = _saved_provider_financial_metrics(symbol, end_date, normalized_period, normalized_limit)
+    return {"rows": refreshed_rows or rows[:normalized_limit], "source": result.source, "saved": True}
+
+
+def _saved_provider_line_items(symbol: str, end_date: date, period: str, limit: int, requested_items: List[str]) -> List[Dict[str, Any]]:
+    rows = storage_mgr.load_provider_line_items_us(symbol=symbol, period=period)
+    filtered = [row for row in rows if str(row.get("report_period") or "") <= end_date.isoformat()]
+    filtered.sort(key=lambda row: str(row.get("report_period") or ""), reverse=True)
+    result_rows = filtered[: max(int(limit or 1), 1)]
+    if not requested_items:
+        return result_rows
+    normalized_rows = []
+    for row in result_rows:
+        normalized = {key: value for key, value in row.items() if key in {"ticker", "report_period", "period", "currency", "updated_at"} or key in requested_items}
+        normalized_rows.append(normalized)
+    return normalized_rows
+
+
+def _fetch_provider_line_items(symbol: str, end_date: date, period: str, limit: int, requested_items: List[str]) -> Dict[str, Any]:
+    normalized_period = str(period or "annual").strip().lower()
+    normalized_limit = max(int(limit or 1), 1)
+    saved_rows = _saved_provider_line_items(symbol, end_date, normalized_period, normalized_limit, requested_items)
+    if len(saved_rows) >= normalized_limit:
+        return {"rows": saved_rows, "source": "local", "saved": True}
+
+    request = DataRequest(
+        category=DataCategory.LINE_ITEMS,
+        symbol=symbol,
+        market=Market.US,
+        asset_type=AssetType.EQUITY,
+        currency="USD",
+        as_of=end_date,
+        period=normalized_period,
+        limit=normalized_limit,
+        fields=tuple(requested_items),
+    )
+    cache_key = _provider_cache_key(request, US_CLOSE_PRICE_SOURCES)
+    cached_result = _get_provider_cache(cache_key, 86400)
+    result = cached_result if cached_result is not None else registry.fetch(request, allowed_provider_ids=US_CLOSE_PRICE_SOURCES)
+    if cached_result is None:
+        _set_provider_cache(cache_key, result)
+    if not result.ok:
+        if saved_rows:
+            return {"rows": saved_rows, "source": "local-stale", "saved": True, "warning": result.error or "provider line items unavailable"}
+        raise HTTPException(status_code=400, detail=result.error or "provider line items unavailable")
+    rows = list(result.data or []) if isinstance(result.data, list) else []
+    if rows:
+        storage_mgr.save_provider_line_items_us(rows)
+    refreshed_rows = _saved_provider_line_items(symbol, end_date, normalized_period, normalized_limit, requested_items)
+    return {"rows": refreshed_rows or rows[:normalized_limit], "source": result.source, "saved": True}
+
+
+def _saved_provider_company_facts(symbol: str) -> Dict[str, Any]:
+    row = storage_mgr.load_provider_company_facts_us(symbol=symbol)
+    return row if isinstance(row, dict) else {}
+
+
+def _fetch_provider_company_facts(symbol: str) -> Dict[str, Any]:
+    saved_row = _saved_provider_company_facts(symbol)
+    if saved_row:
+        return {"row": saved_row, "source": "local", "saved": True}
+
+    request = DataRequest(
+        category=DataCategory.COMPANY_FACTS,
+        symbol=symbol,
+        market=Market.US,
+        asset_type=AssetType.EQUITY,
+        currency="USD",
+        as_of=date.today(),
+    )
+    cache_key = _provider_cache_key(request, US_CLOSE_PRICE_SOURCES)
+    cached_result = _get_provider_cache(cache_key, 86400)
+    result = cached_result if cached_result is not None else registry.fetch(request, allowed_provider_ids=US_CLOSE_PRICE_SOURCES)
+    if cached_result is None:
+        _set_provider_cache(cache_key, result)
+    if not result.ok:
+        raise HTTPException(status_code=400, detail=result.error or "provider company facts unavailable")
+    row = dict(result.data or {}) if isinstance(result.data, dict) else {}
+    if row:
+        storage_mgr.save_provider_company_facts_us(row)
+    refreshed_row = _saved_provider_company_facts(symbol)
+    return {"row": refreshed_row or row, "source": result.source, "saved": True}
+
+
+def _saved_provider_market_cap(symbol: str, end_date: date) -> Optional[float]:
+    metrics_rows = _saved_provider_financial_metrics(symbol, end_date, "annual", 1)
+    if metrics_rows:
+        try:
+            value = float(metrics_rows[0].get("market_cap"))
+            if value > 0:
+                return value
+        except (TypeError, ValueError):
+            pass
+    facts_row = _saved_provider_company_facts(symbol)
+    try:
+        value = float(facts_row.get("market_cap")) if facts_row else 0.0
+        if value > 0:
+            return value
+    except (TypeError, ValueError):
+        return None
+    return None
+
+
+def _fetch_provider_market_cap(symbol: str, end_date: date) -> Dict[str, Any]:
+    saved_value = _saved_provider_market_cap(symbol, end_date)
+    if saved_value is not None:
+        return {"value": saved_value, "source": "local", "saved": True}
+
+    request = DataRequest(
+        category=DataCategory.MARKET_CAP,
+        symbol=symbol,
+        market=Market.US,
+        asset_type=AssetType.EQUITY,
+        currency="USD",
+        as_of=end_date,
+    )
+    cache_key = _provider_cache_key(request, US_CLOSE_PRICE_SOURCES)
+    cached_result = _get_provider_cache(cache_key, 86400)
+    result = cached_result if cached_result is not None else registry.fetch(request, allowed_provider_ids=US_CLOSE_PRICE_SOURCES)
+    if cached_result is None:
+        _set_provider_cache(cache_key, result)
+    if not result.ok:
+        raise HTTPException(status_code=400, detail=result.error or "provider market cap unavailable")
+    value = _to_float(result.data)
+    if value > 0:
+        storage_mgr.save_provider_company_facts_us({"ticker": symbol, "market_cap": value})
+    refreshed_value = _saved_provider_market_cap(symbol, end_date)
+    return {"value": refreshed_value if refreshed_value is not None else value, "source": result.source, "saved": True}
+
+
+@app.get("/api/provider/price-bars")
+def get_provider_price_bars(symbol: str, start_date: str, end_date: str):
+    _ensure_runtime_storage_state()
+    normalized_symbol = _provider_price_symbol(str(symbol or "").strip().upper(), Market.US)
+    if not normalized_symbol:
+        raise HTTPException(status_code=400, detail="symbol is required")
+    start_value = _parse_iso_date_param(start_date, "start_date")
+    end_value = _parse_iso_date_param(end_date, "end_date")
+    if start_value > end_value:
+        raise HTTPException(status_code=400, detail="start_date must be <= end_date")
+    payload = _fetch_provider_price_bars(normalized_symbol, start_value, end_value)
+    return {"status": "success", "data": payload["rows"], "source": payload.get("source", "local"), "count": len(payload["rows"]), "saved": bool(payload.get("saved", False)), "warning": payload.get("warning", "")}
+
+
+@app.get("/api/provider/financial-metrics")
+def get_provider_financial_metrics(symbol: str, end_date: str, period: str = "annual", limit: int = 5):
+    _ensure_runtime_storage_state()
+    normalized_symbol = _provider_price_symbol(str(symbol or "").strip().upper(), Market.US)
+    if not normalized_symbol:
+        raise HTTPException(status_code=400, detail="symbol is required")
+    end_value = _parse_iso_date_param(end_date, "end_date")
+    payload = _fetch_provider_financial_metrics(normalized_symbol, end_value, period, limit)
+    return {"status": "success", "data": payload["rows"], "source": payload.get("source", "local"), "count": len(payload["rows"]), "saved": bool(payload.get("saved", False)), "warning": payload.get("warning", "")}
+
+
+@app.get("/api/provider/line-items")
+def get_provider_line_items(symbol: str, end_date: str, line_items: str, period: str = "annual", limit: int = 5):
+    _ensure_runtime_storage_state()
+    normalized_symbol = _provider_price_symbol(str(symbol or "").strip().upper(), Market.US)
+    if not normalized_symbol:
+        raise HTTPException(status_code=400, detail="symbol is required")
+    requested_items = [item.strip() for item in str(line_items or "").split(",") if item.strip()]
+    if not requested_items:
+        raise HTTPException(status_code=400, detail="line_items is required")
+    end_value = _parse_iso_date_param(end_date, "end_date")
+    payload = _fetch_provider_line_items(normalized_symbol, end_value, period, limit, requested_items)
+    return {"status": "success", "data": payload["rows"], "source": payload.get("source", "local"), "count": len(payload["rows"]), "saved": bool(payload.get("saved", False)), "warning": payload.get("warning", "")}
+
+
+@app.get("/api/provider/company-facts")
+def get_provider_company_facts(symbol: str):
+    _ensure_runtime_storage_state()
+    normalized_symbol = _provider_price_symbol(str(symbol or "").strip().upper(), Market.US)
+    if not normalized_symbol:
+        raise HTTPException(status_code=400, detail="symbol is required")
+    payload = _fetch_provider_company_facts(normalized_symbol)
+    return {"status": "success", "data": payload["row"], "source": payload.get("source", "local"), "saved": bool(payload.get("saved", False))}
+
+
+@app.get("/api/provider/market-cap")
+def get_provider_market_cap(symbol: str, end_date: str):
+    _ensure_runtime_storage_state()
+    normalized_symbol = _provider_price_symbol(str(symbol or "").strip().upper(), Market.US)
+    if not normalized_symbol:
+        raise HTTPException(status_code=400, detail="symbol is required")
+    end_value = _parse_iso_date_param(end_date, "end_date")
+    payload = _fetch_provider_market_cap(normalized_symbol, end_value)
+    return {"status": "success", "data": {"ticker": normalized_symbol, "market_cap": payload["value"]}, "source": payload.get("source", "local"), "saved": bool(payload.get("saved", False))}
+
+
 def _build_portfolio_timeseries(df: pd.DataFrame, start: Optional[str], end: Optional[str]) -> List[Dict[str, object]]:
     work = df.copy()
     work["date"] = pd.to_datetime(work["date"], errors="coerce").dt.date
@@ -2402,14 +2729,25 @@ def _merge_note_text(existing: object, extra: object) -> str:
 
 
 def _build_rebalance_preview(payload: RebalancePreviewRequest) -> Dict[str, object]:
+    print("=" * 80)
+    print("[Rebalance] === _build_rebalance_preview START ===")
     group = _portfolio_group_by_id(payload.group_id)
+    print(f"[Rebalance] group_id={payload.group_id}, group_name={group.get('name')}, members={len(group.get('members', []))}")
     latest_assets = _latest_asset_snapshot_map(include_hidden=True)
+    print(f"[Rebalance] latest_assets keys ({len(latest_assets)}): {list(latest_assets.keys())}")
+    for code, asset in latest_assets.items():
+        print(f"[Rebalance]   {code}: price={asset.get('price')}, qty={asset.get('quantity')}, market={asset.get('market')}, currency={asset.get('currency')}")
     config_assets = _config_asset_map()
+    print(f"[Rebalance] config_assets keys ({len(config_assets)}): {list(config_assets.keys())}")
     trade_summary = {
         str(item.get("asset_code", "")).upper(): item
         for item in _build_trade_position_summary(storage_mgr._read_csv_safe(storage_mgr.trades_path, _trade_columns()))
     }
+    print(f"[Rebalance] trade_summary keys ({len(trade_summary)}): {list(trade_summary.keys())}")
+    for code, ts in trade_summary.items():
+        print(f"[Rebalance]   {code}: position_qty={ts.get('position_qty')}, avg_cost_local={ts.get('avg_cost_local')}")
     override_map = _rebalance_override_map(payload)
+    print(f"[Rebalance] override_map: {override_map}")
     members = list(group.get("members", []))
     effective_members: List[Dict[str, object]] = []
     for member in members:
@@ -2424,6 +2762,39 @@ def _build_rebalance_preview(payload: RebalancePreviewRequest) -> Dict[str, obje
     rebalance_date = str(payload.rebalance_date or date.today().isoformat())
     cash_delta = _to_float(payload.cash_delta)
 
+    # Batch-fetch prices using the same logic as get_current_prices
+    batch_assets: List[Dict[str, object]] = []
+    for member in effective_members:
+        code = str(member.get("asset_code", "")).strip().upper()
+        latest = latest_assets.get(code, {})
+        config = config_assets.get(code)
+        market = str(latest.get("market", "") or (config.market if config else ""))
+        currency = str(latest.get("currency", "") or (config.currency if config else "CNY") or "CNY").upper()
+        market_enum = normalize_market(market)
+        in_batch = market_enum in {Market.US, Market.CN_A, Market.HK}
+        print(f"[Rebalance] batch_asset: code={code}, market={market}, market_enum={market_enum}, currency={currency}, in_batch={in_batch}")
+        if in_batch:
+            batch_assets.append({
+                "asset_code": code,
+                "market": market,
+                "currency": currency,
+            })
+    print(f"[Rebalance] batch_assets count={len(batch_assets)}: {[a['asset_code'] for a in batch_assets]}")
+    price_map: Dict[str, ProviderResult] = {}
+    if batch_assets:
+        print(f"[Rebalance] calling _fetch_us_return_prices(use_live=False)...")
+        price_map = _fetch_us_return_prices(batch_assets, use_live=False)
+        print(f"[Rebalance] _fetch_us_return_prices returned keys: {list(price_map.keys())}")
+        for code, r in price_map.items():
+            print(f"[Rebalance]   {code}: ok={r.ok}, data={r.data}, source={r.source}, error={r.error}")
+        print(f"[Rebalance] calling _fetch_ah_return_prices...")
+        ah_results = _fetch_ah_return_prices(batch_assets)
+        print(f"[Rebalance] _fetch_ah_return_prices returned keys: {list(ah_results.keys())}")
+        for code, r in ah_results.items():
+            print(f"[Rebalance]   {code}: ok={r.ok}, data={r.data}, source={r.source}, error={r.error}")
+        price_map.update(ah_results)
+    print(f"[Rebalance] final price_map keys ({len(price_map)}): {list(price_map.keys())}")
+
     rows: List[Dict[str, object]] = []
     total_value = 0.0
     for member, target_ratio in zip(effective_members, ratios):
@@ -2436,9 +2807,40 @@ def _build_rebalance_preview(payload: RebalancePreviewRequest) -> Dict[str, obje
         currency = str(latest.get("currency", "") or (config.currency if config else "CNY") or "CNY").upper()
         default_quantity = _to_float(summary.get("position_qty")) if _is_stock_asset(latest or {"asset_type": "Stock"}) or summary else _to_float(latest.get("quantity"))
         price_fallback = _to_float(latest.get("price")) or _to_float(summary.get("avg_cost_local"))
-        default_price = _latest_asset_price(code, market, currency, price_fallback) if normalize_market(market) in {Market.US, Market.CN_A, Market.HK} else price_fallback
-        quantity = _to_float(override.get("current_quantity")) if override.get("current_quantity") not in {None, ""} else default_quantity
-        price = _to_float(override.get("current_price")) if override.get("current_price") not in {None, ""} else default_price
+        print(f"[Rebalance] --- asset: {code} ---")
+        print(f"[Rebalance]   market={market}, currency={currency}, market_enum={normalize_market(market)}")
+        print(f"[Rebalance]   latest.price={latest.get('price')}, latest.qty={latest.get('quantity')}")
+        print(f"[Rebalance]   summary.avg_cost_local={summary.get('avg_cost_local')}, summary.position_qty={summary.get('position_qty')}")
+        print(f"[Rebalance]   price_fallback={price_fallback}")
+        # Same price logic as get_current_prices: batch-fetched close → _latest_asset_price → fallback
+        default_price = price_fallback
+        if normalize_market(market) in {Market.US, Market.CN_A, Market.HK}:
+            result = price_map.get(code)
+            print(f"[Rebalance]   price_map.get('{code}') -> result={result is not None}")
+            if result and result.ok:
+                fetched_price = _extract_price(result.data)
+                print(f"[Rebalance]   batch result: ok=True, data={result.data}, fetched_price={fetched_price}")
+                if fetched_price > 0:
+                    default_price = fetched_price
+                    print(f"[Rebalance]   -> using batch-fetched price: {default_price}")
+                else:
+                    print(f"[Rebalance]   -> batch price <= 0, keeping fallback")
+            elif result:
+                print(f"[Rebalance]   batch result: ok=False, error={result.error}")
+            else:
+                print(f"[Rebalance]   -> not in price_map, trying _latest_asset_price...")
+            # If batch fetch didn't give a valid price, try direct call as secondary fallback
+            if default_price <= 0:
+                direct_price = _latest_asset_price(code, market, currency, price_fallback)
+                print(f"[Rebalance]   _latest_asset_price(code={code}, market={market}, currency={currency}, fallback={price_fallback}) -> {direct_price}")
+                if direct_price > 0:
+                    default_price = direct_price
+                    print(f"[Rebalance]   -> using _latest_asset_price: {default_price}")
+        else:
+            print(f"[Rebalance]   market not in US/CN_A/HK, skipping provider fetch")
+        quantity = _to_float(override.get("current_quantity")) if _to_float(override.get("current_quantity")) > 0 else default_quantity
+        price = _to_float(override.get("current_price")) if _to_float(override.get("current_price")) > 0 else default_price
+        print(f"[Rebalance]   final: default_quantity={default_quantity}, quantity={quantity}, default_price={default_price}, price={price}")
         fx_rate = _latest_asset_fx(currency, _to_float(latest.get("fx_rate")) or 1.0)
         current_value = round(quantity * price, 2)
         total_value += current_value
@@ -2484,7 +2886,7 @@ def _build_rebalance_preview(payload: RebalancePreviewRequest) -> Dict[str, obje
             "note": "",
         })
 
-    return {
+    result = {
         "group_id": str(group.get("id") or payload.group_id),
         "group_name": str(group.get("name") or payload.group_id),
         "rebalance_date": rebalance_date,
@@ -2497,6 +2899,13 @@ def _build_rebalance_preview(payload: RebalancePreviewRequest) -> Dict[str, obje
         "note": str(payload.note or "").strip(),
         "orders": orders,
     }
+
+    print(f"[Rebalance] === summary: total_value={round(total_value, 2)}, cash_delta={cash_delta}, target_total={round(target_total_value, 2)} ===")
+    for o in orders:
+        print(f"[Rebalance]   order: {o['asset_code']} current_price={o['current_price']} current_weight={o['current_weight']} side={o['side']} suggested_qty={o['suggested_quantity']}")
+    print("=" * 80)
+
+    return result
 
 
 @app.post("/api/rebalances/preview")
@@ -2738,6 +3147,20 @@ def execute_rebalance(rebalance_id: str, payload: RebalanceExecuteRequest):
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
+configure_agent_api(
+    storage_provider=lambda: storage_mgr,
+    ensure_runtime=_ensure_runtime_storage_state,
+    runtime_payload=_runtime_mode_payload,
+    normalize_symbol=lambda symbol: _provider_price_symbol(symbol, Market.US),
+    parse_date=_parse_iso_date_param,
+    fetch_company_facts=lambda symbol: _fetch_provider_company_facts(symbol),
+    fetch_financial_metrics=lambda symbol, end_date, period, limit: _fetch_provider_financial_metrics(symbol, end_date, period, limit),
+    fetch_line_items=lambda symbol, end_date, period, limit, requested_items: _fetch_provider_line_items(symbol, end_date, period, limit, requested_items),
+    fetch_market_cap=lambda symbol, end_date: _fetch_provider_market_cap(symbol, end_date),
+    fetch_price_bars=lambda symbol, start_date, end_date: _fetch_provider_price_bars(symbol, start_date, end_date),
+)
+app.include_router(agent_router)
+
 # Mount static files to serve index.html
 static_dir = Path(__file__).parent / "static"
 app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
@@ -2751,6 +3174,7 @@ def get_index():
 def get_returns():
     with open(static_dir / "returns.html", "r", encoding="utf-8") as f:
         return f.read()
+
 
 @app.get("/favicon.ico", include_in_schema=False)
 def get_favicon():

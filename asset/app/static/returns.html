@@ -130,7 +130,7 @@
                                     <div class="text-xs text-gray-500">{{ member.price_source || 'recorded close' }}</div>
                                     <div v-if="member.price_error || member.fx_error" class="text-xs text-orange-600">已用 fallback 估算</div>
                                 </td>
-                                <td class="px-3 py-2 text-right">¥{{ formatMoney(Math.abs(member.trade_value_cny)) }}</td>
+                                <td class="px-3 py-2 text-right">{{ formatMoney(member.current_value_local) }} {{ member.currency }}</td>
                             </tr>
                             <tr v-if="selectedGroupRows.length === 0">
                                 <td colspan="4" class="text-center py-4 text-gray-500">这个组合还没有标的。</td>

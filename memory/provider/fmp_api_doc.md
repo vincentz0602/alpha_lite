@@ -272,6 +272,17 @@ latest_free_cash_flow = enterpriseValue / evToFreeCashFlow
 latest_free_cash_flow = marketCap * freeCashFlowYield
 ```
 
+### COMPANY_NEWS / INSIDER_TRADES
+
+| Item | Value |
+| --- | --- |
+| Status | Subscription-blocked in current Alpha Lite environment |
+| Stable API | Guessed `stable/stock-news`, `stable/news`, `stable/insider-trading` return HTTP 404 |
+| Non-stable API | `api/v3/stock_news`, `api/v3/press-releases`, `api/v3/insider-trading`, `api/v4/insider-trading`, `api/v4/insider-roaster-statistic`, `api/v4/senate-disclosure-rss-feed` return HTTP 403 with the current key |
+| Implication | Treat these as unavailable under the current FMP subscription; do not wire app-facing provider categories until access is confirmed |
+
+Practical rule for Alpha Lite: under the current FMP key, `CompanyNews` and `InsiderTrade` should be considered blocked by subscription rather than missing only because of adapter work. The next decision is product-level: upgrade FMP access or use another provider for those two datasets.
+
 ### ANALYST_ESTIMATES
 
 | Item | Value |

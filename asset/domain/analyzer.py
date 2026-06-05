@@ -16,6 +16,22 @@ class AssetAnalyzer:
         """
         config = self.storage.load_config()
         
+        # Load previous valuations so we can carry forward prices when provider is down
+        prev_prices: dict[str, float] = {}
+        prev_fx: dict[str, float] = {}
+        if self.storage.valuations_path.exists():
+            prev_df = pd.read_csv(self.storage.valuations_path)
+            if not prev_df.empty:
+                latest_by_code = prev_df.sort_values("date", kind="mergesort").drop_duplicates(subset=["asset_code"], keep="last")
+                for _, row in latest_by_code.iterrows():
+                    code = str(row.get("asset_code", "")).strip().upper()
+                    p = float(row.get("price") or 0)
+                    f = float(row.get("fx_rate") or 0)
+                    if p > 0:
+                        prev_prices[code] = p
+                    if f > 0:
+                        prev_fx[code] = f
+        
         positions_result = registry.fetch(DataRequest(category=DataCategory.POSITIONS, market=Market.GLOBAL, as_of=dt))
         if positions_result.ok:
             positions = positions_result.data
@@ -43,7 +59,7 @@ class AssetAnalyzer:
                 price = float(price_result.data)
             else:
                 print(f"[ProviderRegistry] price missing for {asset.code}: {price_result.error}")
-                price = 0.0
+                price = prev_prices.get(asset.code.upper(), 0.0)
 
             if asset.currency != "CNY":
                 fx_result = registry.fetch(DataRequest(
@@ -58,7 +74,7 @@ class AssetAnalyzer:
                     fx_rate = float(fx_result.data)
                 else:
                     print(f"[ProviderRegistry] FX fallback for {asset.currency}/CNY: {fx_result.error}")
-                    fx_rate = 1.0
+                    fx_rate = prev_fx.get(asset.code.upper(), 1.0)
             else:
                 fx_rate = 1.0
                 

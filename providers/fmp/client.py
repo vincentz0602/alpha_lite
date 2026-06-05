@@ -46,12 +46,15 @@ class FMPClient:
     supported_data = {
         "quote": "实时/最新行情、价格、市值、成交量、EPS、PE、交易所等",
         "historical_price_eod": "历史日线 EOD 行情，用于获取最近前一交易日收盘价",
+        "historical_price_bars": "历史日线 OHLCV 区间行情，用于 agent price bars 与回溯分析",
         "fx_previous_close": "外汇历史 EOD 收盘价，用于 USD/CNY、HKD/CNY 及反向换算",
         "profile": "公司资料、行业、板块、官网、Beta、CEO、员工数、IPO 日期等",
         "income_statement": "利润表：收入、毛利、营业利润、净利润、EPS、税费等",
         "balance_sheet": "资产负债表：现金、资产、负债、权益、债务、流动资产/负债等",
         "cash_flow_statement": "现金流量表：经营现金流、资本开支、自由现金流、回购、股息等",
         "key_metrics": "关键指标：ROIC、ROE、每股收入、每股现金流、估值倍数等",
+        "ratios": "财务比率：估值、利润率、周转率、流动性、杠杆和 per-share 指标等",
+        "ratios_ttm": "TTM 财务比率：适合 ai-hedge-fund financial metrics 的 ttm 模式",
         "financial_growth": "财务增长：收入、净利、EPS、现金流、股息等增长率",
         "analyst_estimates": "分析师预测：未来收入、EBITDA、EBIT、净利、EPS 等估计",
         "discounted_cash_flow": "FMP 官方 DCF 估值结果，如 DCF 价值、股价等",
@@ -64,6 +67,8 @@ class FMPClient:
         "balance_sheet": ("balance-sheet-statement", {"symbol": "{symbol}", "period": "annual", "limit": 5}),
         "cash_flow_statement": ("cash-flow-statement", {"symbol": "{symbol}", "period": "annual", "limit": 5}),
         "key_metrics": ("key-metrics", {"symbol": "{symbol}", "period": "annual", "limit": 5}),
+        "ratios": ("ratios", {"symbol": "{symbol}", "period": "annual", "limit": 5}),
+        "ratios_ttm": ("ratios-ttm", {"symbol": "{symbol}", "limit": 5}),
         "financial_growth": ("financial-growth", {"symbol": "{symbol}", "period": "annual", "limit": 5}),
         "analyst_estimates": ("analyst-estimates", {"symbol": "{symbol}", "period": "annual", "limit": 5}),
         "discounted_cash_flow": ("discounted-cash-flow", {"symbol": "{symbol}"}),
@@ -125,6 +130,18 @@ class FMPClient:
     def quote(self, symbol: str) -> Dict[str, Any]:
         return self._first_dict(self.get("quote", symbol=symbol))
 
+    def historical_price_bars(self, symbol: str, start_date: date | str, end_date: date | str) -> List[Dict[str, Any]]:
+        start = self._normalize_date_value(start_date)
+        end = self._normalize_date_value(end_date)
+        rows = self._list_of_dicts(self.get("historical-price-eod/full", symbol=symbol, **{"from": start, "to": end}))
+        rows = [
+            row
+            for row in rows
+            if row.get("date") and row.get("open") is not None and row.get("high") is not None and row.get("low") is not None and row.get("close") is not None
+        ]
+        rows.sort(key=lambda row: row["date"])
+        return rows
+
     def previous_close(self, symbol: str, as_of: Optional[date] = None, lookback_days: int = 10) -> Dict[str, Any]:
         end = (as_of or date.today()) - timedelta(days=1)
         start = end - timedelta(days=lookback_days)
@@ -160,6 +177,15 @@ class FMPClient:
     def key_metrics(self, symbol: str, period: str = "annual", limit: int = 5) -> List[Dict[str, Any]]:
         return self._list_of_dicts(self.get("key-metrics", symbol=symbol, period=period, limit=limit))
 
+    def ratios(self, symbol: str, period: str = "annual", limit: int = 5) -> List[Dict[str, Any]]:
+        return self._list_of_dicts(self.get("ratios", symbol=symbol, period=period, limit=limit))
+
+    def ratios_ttm(self, symbol: str, limit: int = 5) -> List[Dict[str, Any]]:
+        return self._list_of_dicts(self.get("ratios-ttm", symbol=symbol, limit=limit))
+
+    def financial_growth(self, symbol: str, period: str = "annual", limit: int = 5) -> List[Dict[str, Any]]:
+        return self._list_of_dicts(self.get("financial-growth", symbol=symbol, period=period, limit=limit))
+
     def analyst_estimates(self, symbol: str, period: str = "annual", limit: int = 5) -> List[Dict[str, Any]]:
         return self._list_of_dicts(self.get("analyst-estimates", symbol=symbol, period=period, limit=limit))
 
@@ -176,6 +202,12 @@ class FMPClient:
             else:
                 formatted[key] = value
         return formatted
+
+    @staticmethod
+    def _normalize_date_value(value: date | str) -> str:
+        if isinstance(value, date):
+            return value.isoformat()
+        return str(value)
 
     @staticmethod
     def _first_dict(data: Any) -> Dict[str, Any]:
