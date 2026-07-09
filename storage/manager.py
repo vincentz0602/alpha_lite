@@ -32,6 +32,7 @@ class StorageManager:
         self.asset_visibility_path = self.base_dir / "asset_visibility.csv"
         self.rebalance_events_path = self.base_dir / "rebalance_events.csv"
         self.rebalance_orders_path = self.base_dir / "rebalance_orders.csv"
+        self.capital_rotations_path = self.base_dir / "capital_rotations.csv"
         self.trade_undo_stack_path = self.base_dir / "trade_undo_stack.json"
         self.trade_redo_stack_path = self.base_dir / "trade_redo_stack.json"
         self.trade_action_log_path = self.base_dir / "trade_action_log.jsonl"
@@ -61,6 +62,7 @@ class StorageManager:
             self.asset_visibility_path,
             self.rebalance_events_path,
             self.rebalance_orders_path,
+            self.capital_rotations_path,
             self.trade_undo_stack_path,
             self.trade_redo_stack_path,
             self.trade_action_log_path,

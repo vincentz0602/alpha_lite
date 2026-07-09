@@ -139,6 +139,18 @@ class RebalanceExecuteRequest(BaseModel):
     note: Optional[str] = ""
 
 
+class CapitalRotationEntry(BaseModel):
+    rotation_id: Optional[str] = None
+    date: str
+    name: str
+    source_asset_codes: List[str] = []
+    target_asset_codes: List[str] = []
+    sell_trade_uids: List[str] = []
+    buy_trade_uids: List[str] = []
+    status: Optional[str] = "ACTIVE"
+    notes: Optional[str] = ""
+
+
 class RuntimeModeUpdate(BaseModel):
     mode: str
     clone_live: bool = True
@@ -171,6 +183,7 @@ def _data_file_paths(manager: StorageManager) -> List[Path]:
         manager.asset_visibility_path,
         manager.rebalance_events_path,
         manager.rebalance_orders_path,
+        manager.capital_rotations_path,
         manager.trade_undo_stack_path,
         manager.trade_redo_stack_path,
         manager.trade_action_log_path,
@@ -616,6 +629,44 @@ def get_portfolio_timeseries(start: Optional[str] = None, end: Optional[str] = N
         return rows
     except HTTPException:
         raise
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.get("/api/capital-rotations")
+def get_capital_rotations():
+    return _build_capital_rotation_performance()
+
+
+@app.post("/api/capital-rotations")
+def save_capital_rotation(entry: CapitalRotationEntry):
+    try:
+        row = _normalize_capital_rotation_entry(entry)
+        df = _read_capital_rotations_df()
+        if not df.empty:
+            df = df[df["rotation_id"].astype(str) != row["rotation_id"]]
+        df = pd.concat([df, pd.DataFrame([row], columns=_capital_rotation_columns())], ignore_index=True)
+        storage_mgr._append_csv_safe(storage_mgr.capital_rotations_path, df, unique_cols=["rotation_id"])
+        return {"status": "success", "data": _build_capital_rotation_performance(row["rotation_id"])}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.delete("/api/capital-rotations/{rotation_id}")
+def delete_capital_rotation(rotation_id: str):
+    try:
+        df = _read_capital_rotations_df()
+        if df.empty:
+            return {"status": "success", "deleted": rotation_id}
+        df = df[df["rotation_id"].astype(str) != str(rotation_id)]
+        storage_mgr._backup()
+        if df.empty:
+            storage_mgr.capital_rotations_path.unlink(missing_ok=True)
+        else:
+            df.to_csv(storage_mgr.capital_rotations_path, index=False)
+        return {"status": "success", "deleted": rotation_id}
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -1888,6 +1939,229 @@ def _resample_weekly(rows: List[Dict[str, object]]) -> List[Dict[str, object]]:
     return list(latest_by_week.values())
 
 
+def _capital_rotation_columns() -> List[str]:
+    return [
+        "rotation_id", "date", "name", "source_asset_codes", "target_asset_codes",
+        "sell_trade_uids", "buy_trade_uids", "status", "notes", "created_at", "updated_at"
+    ]
+
+
+def _json_list_cell(values: object) -> str:
+    if values is None:
+        return "[]"
+    if isinstance(values, str):
+        items = [item.strip() for item in values.replace("\n", ",").split(",") if item.strip()]
+    else:
+        try:
+            items = [str(item).strip() for item in values if str(item).strip()]
+        except TypeError:
+            items = []
+    return json.dumps(items, ensure_ascii=False)
+
+
+def _parse_json_list_cell(value: object) -> List[str]:
+    if value is None or (isinstance(value, float) and math.isnan(value)):
+        return []
+    text = str(value or "").strip()
+    if not text:
+        return []
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, list):
+            return [str(item).strip() for item in parsed if str(item).strip()]
+    except json.JSONDecodeError:
+        pass
+    return [item.strip() for item in text.replace("|", ",").split(",") if item.strip()]
+
+
+def _read_capital_rotations_df() -> pd.DataFrame:
+    df = storage_mgr._read_csv_safe(storage_mgr.capital_rotations_path, _capital_rotation_columns())
+    for col in _capital_rotation_columns():
+        if col not in df.columns:
+            df[col] = ""
+    return df[_capital_rotation_columns()]
+
+
+def _normalize_capital_rotation_entry(entry: CapitalRotationEntry) -> Dict[str, object]:
+    rotation_date = _parse_iso_date_param(entry.date, "date").isoformat()
+    name = str(entry.name or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="name is required")
+    sell_uids = [uid for uid in _parse_json_list_cell(_json_list_cell(entry.sell_trade_uids)) if uid]
+    buy_uids = [uid for uid in _parse_json_list_cell(_json_list_cell(entry.buy_trade_uids)) if uid]
+    if not sell_uids and not buy_uids:
+        raise HTTPException(status_code=400, detail="select at least one sell or buy trade")
+    now = datetime.now().isoformat(timespec="seconds")
+    existing = {}
+    if entry.rotation_id:
+        current = _read_capital_rotations_df()
+        matches = current[current["rotation_id"].astype(str) == str(entry.rotation_id)]
+        if not matches.empty:
+            existing = matches.iloc[-1].to_dict()
+    return {
+        "rotation_id": str(entry.rotation_id or uuid.uuid4()),
+        "date": rotation_date,
+        "name": name,
+        "source_asset_codes": _json_list_cell([str(code).strip().upper() for code in entry.source_asset_codes]),
+        "target_asset_codes": _json_list_cell([str(code).strip().upper() for code in entry.target_asset_codes]),
+        "sell_trade_uids": _json_list_cell(sell_uids),
+        "buy_trade_uids": _json_list_cell(buy_uids),
+        "status": str(entry.status or "ACTIVE").strip().upper(),
+        "notes": str(entry.notes or "").strip(),
+        "created_at": str(existing.get("created_at") or now),
+        "updated_at": now,
+    }
+
+
+def _trade_fx_to_cny(row: Dict[str, object]) -> float:
+    currency = str(row.get("currency") or "CNY").upper()
+    if currency == "CNY":
+        return 1.0
+    row_fx = _to_float(row.get("fx_rate"))
+    if row_fx > 0 and abs(row_fx - 1.0) > 1e-9:
+        return row_fx
+    return _latest_asset_fx(currency, 1.0)
+
+
+def _realized_pnl_by_trade_uid(trades_df: pd.DataFrame) -> Dict[str, Dict[str, object]]:
+    if trades_df.empty:
+        return {}
+    work = trades_df.copy()
+    for col in ["quantity", "price", "fee", "tax", "net_local", "fx_rate"]:
+        if col in work.columns:
+            work[col] = pd.to_numeric(work[col], errors="coerce").fillna(0.0)
+    for col in ["uid", "date", "asset_code", "asset_name", "market", "currency", "side"]:
+        if col not in work.columns:
+            work[col] = ""
+        work[col] = work[col].fillna("").astype(str)
+    work["asset_code"] = work["asset_code"].str.upper()
+    work["side"] = work["side"].str.upper()
+    work["_row_order"] = range(len(work))
+    work = work.sort_values(["asset_code", "date", "_row_order"], kind="mergesort")
+
+    realized: Dict[str, Dict[str, object]] = {}
+    for asset_code, grp in work.groupby("asset_code"):
+        quantity = 0.0
+        cost_local = 0.0
+        for _, row in grp.iterrows():
+            side = str(row.get("side") or "").upper()
+            q = _to_float(row.get("quantity"))
+            net_local = _to_float(row.get("net_local"))
+            if side == "BUY":
+                quantity += q
+                cost_local += net_local
+                continue
+            if side == "RESET":
+                quantity = q
+                cost_local = net_local
+                continue
+            if side != "SELL" or quantity <= 0:
+                continue
+            sell_qty = min(q, quantity)
+            avg_local = cost_local / quantity if quantity else 0.0
+            pnl_local = net_local - avg_local * sell_qty
+            fx_rate = _trade_fx_to_cny(row.to_dict())
+            realized[str(row.get("uid") or "")] = {
+                "asset_code": asset_code,
+                "realized_pnl_local": round(pnl_local, 6),
+                "realized_pnl_cny": round(pnl_local * fx_rate, 2),
+                "cost_released_local": round(avg_local * sell_qty, 6),
+                "cost_released_cny": round(avg_local * sell_qty * fx_rate, 2),
+                "proceeds_local": round(net_local, 6),
+                "proceeds_cny": round(net_local * fx_rate, 2),
+            }
+            cost_local -= avg_local * sell_qty
+            quantity -= sell_qty
+            if abs(quantity) < 1e-10:
+                quantity = 0.0
+                cost_local = 0.0
+    return realized
+
+
+def _current_target_value_cny(asset_codes: List[str]) -> float:
+    if not asset_codes:
+        return 0.0
+    latest_assets = _latest_asset_snapshot_map(include_hidden=True)
+    trade_summary = {
+        str(item.get("asset_code") or "").upper(): item
+        for item in _build_trade_position_summary(storage_mgr._read_csv_safe(storage_mgr.trades_path, _trade_columns()))
+    }
+    total = 0.0
+    for code in {str(item).strip().upper() for item in asset_codes if str(item).strip()}:
+        summary = trade_summary.get(code, {})
+        quantity = _to_float(summary.get("position_qty"))
+        if quantity <= 0:
+            continue
+        latest = latest_assets.get(code, {})
+        market = str(summary.get("market") or latest.get("market") or "")
+        currency = str(summary.get("currency") or latest.get("currency") or "CNY").upper()
+        fallback_price = _to_float(latest.get("price")) or _to_float(summary.get("avg_cost_local"))
+        price = _latest_asset_price(code, market, currency, fallback_price)
+        fx_rate = _latest_asset_fx(currency, _to_float(latest.get("fx_rate")) or 1.0)
+        total += quantity * price * fx_rate
+    return round(total, 2)
+
+
+def _build_capital_rotation_performance(rotation_id: Optional[str] = None):
+    rotations_df = _read_capital_rotations_df()
+    if rotations_df.empty:
+        return [] if rotation_id is None else {}
+    if rotation_id:
+        rotations_df = rotations_df[rotations_df["rotation_id"].astype(str) == str(rotation_id)]
+        if rotations_df.empty:
+            return {}
+
+    trades_df = storage_mgr._read_csv_safe(storage_mgr.trades_path, _trade_columns())
+    trades_by_uid = {
+        str(row.get("uid") or ""): row
+        for row in trades_df.fillna("").to_dict(orient="records")
+    } if not trades_df.empty else {}
+    realized_by_uid = _realized_pnl_by_trade_uid(trades_df)
+
+    rows = []
+    for raw in rotations_df.sort_values(["date", "updated_at"], ascending=[False, False], kind="mergesort").to_dict(orient="records"):
+        source_codes = [code.upper() for code in _parse_json_list_cell(raw.get("source_asset_codes"))]
+        target_codes = [code.upper() for code in _parse_json_list_cell(raw.get("target_asset_codes"))]
+        sell_uids = _parse_json_list_cell(raw.get("sell_trade_uids"))
+        buy_uids = _parse_json_list_cell(raw.get("buy_trade_uids"))
+        sell_trades = [trades_by_uid[uid] for uid in sell_uids if uid in trades_by_uid]
+        buy_trades = [trades_by_uid[uid] for uid in buy_uids if uid in trades_by_uid]
+
+        sell_proceeds_cny = sum(_to_float(trade.get("net_local")) * _trade_fx_to_cny(trade) for trade in sell_trades)
+        exit_realized_pnl_cny = sum(_to_float(realized_by_uid.get(uid, {}).get("realized_pnl_cny")) for uid in sell_uids)
+        buy_cost_cny = sum(_to_float(trade.get("net_local")) * _trade_fx_to_cny(trade) for trade in buy_trades)
+        inferred_targets = target_codes or sorted({str(trade.get("asset_code") or "").upper() for trade in buy_trades if trade.get("asset_code")})
+        target_current_value_cny = _current_target_value_cny(inferred_targets)
+        deploy_unrealized_pnl_cny = target_current_value_cny - buy_cost_cny if buy_cost_cny > 0 else 0.0
+        total_rotation_pnl_cny = exit_realized_pnl_cny + deploy_unrealized_pnl_cny
+
+        rows.append({
+            "rotation_id": str(raw.get("rotation_id") or ""),
+            "date": str(raw.get("date") or ""),
+            "name": str(raw.get("name") or ""),
+            "source_asset_codes": source_codes,
+            "target_asset_codes": inferred_targets,
+            "sell_trade_uids": sell_uids,
+            "buy_trade_uids": buy_uids,
+            "status": str(raw.get("status") or "ACTIVE"),
+            "notes": str(raw.get("notes") or ""),
+            "sell_proceeds_cny": round(sell_proceeds_cny, 2),
+            "buy_cost_cny": round(buy_cost_cny, 2),
+            "target_current_value_cny": round(target_current_value_cny, 2),
+            "exit_realized_pnl_cny": round(exit_realized_pnl_cny, 2),
+            "deploy_unrealized_pnl_cny": round(deploy_unrealized_pnl_cny, 2),
+            "total_rotation_pnl_cny": round(total_rotation_pnl_cny, 2),
+            "capital_deployed_cny": round(max(buy_cost_cny, sell_proceeds_cny), 2),
+            "return_pct": round((total_rotation_pnl_cny / buy_cost_cny) * 100, 2) if buy_cost_cny > 0 else 0.0,
+            "sell_trades": sell_trades,
+            "buy_trades": buy_trades,
+            "created_at": str(raw.get("created_at") or ""),
+            "updated_at": str(raw.get("updated_at") or ""),
+        })
+
+    return rows[0] if rotation_id else rows
+
+
 def _default_fee_policy() -> Dict[str, object]:
     return {
         "version": "1.0",
@@ -1990,6 +2264,7 @@ def _capture_trade_state() -> Dict[str, Optional[str]]:
         "asset_visibility_csv": storage_mgr.asset_visibility_path.read_text(encoding="utf-8") if storage_mgr.asset_visibility_path.exists() else None,
         "rebalance_events_csv": storage_mgr.rebalance_events_path.read_text(encoding="utf-8") if storage_mgr.rebalance_events_path.exists() else None,
         "rebalance_orders_csv": storage_mgr.rebalance_orders_path.read_text(encoding="utf-8") if storage_mgr.rebalance_orders_path.exists() else None,
+        "capital_rotations_csv": storage_mgr.capital_rotations_path.read_text(encoding="utf-8") if storage_mgr.capital_rotations_path.exists() else None,
     }
 
 
@@ -2000,6 +2275,7 @@ def _restore_trade_state(state: Dict[str, Optional[str]]) -> None:
         ("asset_visibility_csv", storage_mgr.asset_visibility_path),
         ("rebalance_events_csv", storage_mgr.rebalance_events_path),
         ("rebalance_orders_csv", storage_mgr.rebalance_orders_path),
+        ("capital_rotations_csv", storage_mgr.capital_rotations_path),
     ]:
         content = state.get(key)
         if content is None:
@@ -2863,6 +3139,11 @@ def _build_rebalance_preview(payload: RebalancePreviewRequest) -> Dict[str, obje
         delta_value = round(target_value - _to_float(row["current_value"]), 2)
         unit_value = _to_float(row["current_price"])
         suggested_quantity = round(abs(delta_value) / unit_value, 8) if unit_value > 0 else 0.0
+        # 允许前端覆盖建议数量（仅当 override 中显式提供了该字段时）
+        row_code = str(row["asset_code"]).strip().upper()
+        row_override = override_map.get(row_code, {})
+        if row_override.get("suggested_quantity") is not None:
+            suggested_quantity = _to_float(row_override.get("suggested_quantity"))
         side = "HOLD"
         if delta_value > 0.01 and suggested_quantity > 0:
             side = "BUY"

@@ -89,6 +89,9 @@
                     <button @click="switchToRebalances" :class="currentTab === 'rebalances' ? 'inline-block p-4 text-blue-600 border-b-2 border-blue-600 rounded-t-lg active bg-gray-100' : 'inline-block p-4 border-b-2 border-transparent rounded-t-lg hover:text-gray-600 hover:border-gray-300'">⚖️ 调仓记录</button>
                 </li>
                 <li class="mr-2">
+                    <button @click="switchToPerformance" :class="currentTab === 'performance' ? 'inline-block p-4 text-blue-600 border-b-2 border-blue-600 rounded-t-lg active bg-gray-100' : 'inline-block p-4 border-b-2 border-transparent rounded-t-lg hover:text-gray-600 hover:border-gray-300'">📈 收益复盘</button>
+                </li>
+                <li class="mr-2">
                     <a href="/returns" class="inline-block p-4 border-b-2 border-transparent rounded-t-lg hover:text-gray-600 hover:border-gray-300">💹 当前收益</a>
                 </li>
                 <li class="mr-2">
@@ -787,7 +790,9 @@
                                     </td>
                                     <td class="px-3 py-2 text-right">{{ formatAmount(item.target_value) }}</td>
                                     <td class="px-3 py-2 text-right" :class="Number(item.delta_value) >= 0 ? 'text-green-600 font-bold' : 'text-red-600 font-bold'">{{ signedAmount(item.delta_value) }}</td>
-                                    <td class="px-3 py-2 text-right">{{ Number(item.suggested_quantity).toLocaleString(undefined, {maximumFractionDigits: 4}) }}</td>
+                                    <td class="px-3 py-2 text-right">
+                                        <input type="number" step="0.0001" min="0" :value="item.suggested_quantity" @input="setRebalanceOverride(item.asset_code, 'suggested_quantity', $event.target.value)" class="w-24 p-1 border rounded text-right font-bold">
+                                    </td>
                                     <td class="px-3 py-2">
                                         <span class="px-2 py-1 rounded text-xs" :class="item.side === 'BUY' ? 'bg-blue-100 text-blue-700' : item.side === 'SELL' ? 'bg-orange-100 text-orange-700' : 'bg-gray-100 text-gray-600'">{{ item.side }}</span>
                                     </td>
@@ -967,6 +972,144 @@
             </div>
 
             <div class="bg-white p-6 rounded-lg shadow">
+                <div class="flex flex-col md:flex-row md:items-start md:justify-between gap-4 border-b pb-4 mb-4">
+                    <div>
+                        <h2 class="text-xl font-semibold">资金调动收益复盘</h2>
+                        <p class="text-sm text-gray-500 mt-1">把一次卖出和后续买入串成一笔资金决策，单独观察退出收益、再部署收益和总收益。</p>
+                    </div>
+                    <button @click="resetRotationForm" class="bg-white border border-gray-300 text-gray-700 px-3 py-2 rounded text-sm font-bold hover:bg-gray-100">新建调动</button>
+                </div>
+
+                <div v-if="rotationMessage" class="mb-4 text-sm font-semibold" :class="rotationIsError ? 'text-red-600' : 'text-green-600'">{{ rotationMessage }}</div>
+
+                <div class="grid grid-cols-1 lg:grid-cols-3 gap-5 mb-6">
+                    <form @submit.prevent="saveRotation" class="space-y-3 bg-gray-50 border border-gray-200 rounded p-4">
+                        <div>
+                            <label class="block text-sm font-medium">调动名称</label>
+                            <input type="text" v-model="rotationForm.name" required class="mt-1 block w-full p-2 border rounded" placeholder="如 第二层基金切换到 XXX">
+                        </div>
+                        <div>
+                            <label class="block text-sm font-medium">调动日期</label>
+                            <input type="date" v-model="rotationForm.date" required class="mt-1 block w-full p-2 border rounded">
+                        </div>
+                        <div>
+                            <label class="block text-sm font-medium">卖出来源资产</label>
+                            <input type="text" v-model="rotationForm.sourceText" class="mt-1 block w-full p-2 border rounded" placeholder="逗号分隔，如 FUND_006966, SGOV">
+                        </div>
+                        <div>
+                            <label class="block text-sm font-medium">买入目标资产</label>
+                            <input type="text" v-model="rotationForm.targetText" class="mt-1 block w-full p-2 border rounded" placeholder="逗号分隔，如 PDD, BTG">
+                        </div>
+                        <div>
+                            <label class="block text-sm font-medium">备注</label>
+                            <textarea v-model="rotationForm.notes" rows="3" class="mt-1 block w-full p-2 border rounded" placeholder="调动原因、假设、复盘点"></textarea>
+                        </div>
+                        <button type="submit" class="w-full bg-indigo-600 text-white p-2 rounded font-bold hover:bg-indigo-700" :disabled="rotationLoading">
+                            {{ rotationForm.rotation_id ? '保存调动' : '创建调动' }}
+                        </button>
+                    </form>
+
+                    <div class="lg:col-span-2 grid grid-cols-1 md:grid-cols-2 gap-4">
+                        <div class="border border-orange-100 rounded p-4">
+                            <div class="font-semibold text-orange-700 mb-2">关联卖出流水</div>
+                            <div class="max-h-72 overflow-y-auto space-y-2">
+                                <label v-for="item in rotationSellCandidates" :key="item.uid" class="flex items-start gap-2 text-sm border-b border-gray-100 pb-2">
+                                    <input type="checkbox" :value="item.uid" v-model="rotationForm.sell_trade_uids" class="mt-1">
+                                    <span>
+                                        <span class="font-bold">{{ item.date }} {{ item.asset_code }}</span>
+                                        <span class="text-orange-600">SELL</span>
+                                        <span class="block text-xs text-gray-500">{{ formatAmount(item.net_local) }} {{ item.currency }} / {{ item.notes }}</span>
+                                    </span>
+                                </label>
+                                <div v-if="rotationSellCandidates.length === 0" class="text-sm text-gray-500">暂无卖出流水。</div>
+                            </div>
+                        </div>
+                        <div class="border border-blue-100 rounded p-4">
+                            <div class="font-semibold text-blue-700 mb-2">关联买入流水</div>
+                            <div class="max-h-72 overflow-y-auto space-y-2">
+                                <label v-for="item in rotationBuyCandidates" :key="item.uid" class="flex items-start gap-2 text-sm border-b border-gray-100 pb-2">
+                                    <input type="checkbox" :value="item.uid" v-model="rotationForm.buy_trade_uids" class="mt-1">
+                                    <span>
+                                        <span class="font-bold">{{ item.date }} {{ item.asset_code }}</span>
+                                        <span class="text-blue-600">BUY</span>
+                                        <span class="block text-xs text-gray-500">{{ formatAmount(item.net_local) }} {{ item.currency }} / {{ item.notes }}</span>
+                                    </span>
+                                </label>
+                                <div v-if="rotationBuyCandidates.length === 0" class="text-sm text-gray-500">暂无买入流水。</div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-4">
+                    <div class="bg-gray-50 p-3 rounded border border-gray-200">
+                        <div class="text-xs text-gray-500">调动数量</div>
+                        <div class="text-lg font-bold">{{ rotationSummary.count }}</div>
+                    </div>
+                    <div class="bg-gray-50 p-3 rounded border border-gray-200">
+                        <div class="text-xs text-gray-500">退出已实现</div>
+                        <div class="text-lg font-bold" :class="rotationSummary.exit >= 0 ? 'text-green-600' : 'text-red-600'">{{ signedCny(rotationSummary.exit) }}</div>
+                    </div>
+                    <div class="bg-gray-50 p-3 rounded border border-gray-200">
+                        <div class="text-xs text-gray-500">再部署收益</div>
+                        <div class="text-lg font-bold" :class="rotationSummary.deploy >= 0 ? 'text-green-600' : 'text-red-600'">{{ signedCny(rotationSummary.deploy) }}</div>
+                    </div>
+                    <div class="bg-gray-50 p-3 rounded border border-gray-200">
+                        <div class="text-xs text-gray-500">合计调动收益</div>
+                        <div class="text-lg font-bold" :class="rotationSummary.total >= 0 ? 'text-green-600' : 'text-red-600'">{{ signedCny(rotationSummary.total) }}</div>
+                    </div>
+                </div>
+
+                <div id="rotationChart" style="width:100%;height:360px;"></div>
+
+                <div class="overflow-x-auto mt-4">
+                    <table class="min-w-full text-sm text-left">
+                        <thead class="text-xs text-gray-700 uppercase bg-gray-100">
+                            <tr>
+                                <th class="px-3 py-2">调动</th>
+                                <th class="px-3 py-2">来源 -> 目标</th>
+                                <th class="px-3 py-2 text-right">卖出回收</th>
+                                <th class="px-3 py-2 text-right">买入成本</th>
+                                <th class="px-3 py-2 text-right">当前目标价值</th>
+                                <th class="px-3 py-2 text-right">退出收益</th>
+                                <th class="px-3 py-2 text-right">再部署收益</th>
+                                <th class="px-3 py-2 text-right">总收益</th>
+                                <th class="px-3 py-2 text-center">操作</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <tr v-for="item in capitalRotations" :key="item.rotation_id" class="border-b hover:bg-gray-50">
+                                <td class="px-3 py-2">
+                                    <div class="font-bold">{{ item.name }}</div>
+                                    <div class="text-xs text-gray-500">{{ item.date }} / {{ item.status }}</div>
+                                </td>
+                                <td class="px-3 py-2 text-xs">
+                                    <div>{{ (item.source_asset_codes || []).join(', ') || '-' }}</div>
+                                    <div class="text-gray-400">-> {{ (item.target_asset_codes || []).join(', ') || '-' }}</div>
+                                </td>
+                                <td class="px-3 py-2 text-right">{{ formatCny(item.sell_proceeds_cny) }}</td>
+                                <td class="px-3 py-2 text-right">{{ formatCny(item.buy_cost_cny) }}</td>
+                                <td class="px-3 py-2 text-right">{{ formatCny(item.target_current_value_cny) }}</td>
+                                <td class="px-3 py-2 text-right" :class="Number(item.exit_realized_pnl_cny || 0) >= 0 ? 'text-green-600 font-bold' : 'text-red-600 font-bold'">{{ signedCny(item.exit_realized_pnl_cny) }}</td>
+                                <td class="px-3 py-2 text-right" :class="Number(item.deploy_unrealized_pnl_cny || 0) >= 0 ? 'text-green-600 font-bold' : 'text-red-600 font-bold'">{{ signedCny(item.deploy_unrealized_pnl_cny) }}</td>
+                                <td class="px-3 py-2 text-right" :class="Number(item.total_rotation_pnl_cny || 0) >= 0 ? 'text-green-600 font-bold' : 'text-red-600 font-bold'">
+                                    <div>{{ signedCny(item.total_rotation_pnl_cny) }}</div>
+                                    <div class="text-xs text-gray-500">{{ Number(item.return_pct || 0).toFixed(2) }}%</div>
+                                </td>
+                                <td class="px-3 py-2 text-center">
+                                    <button @click="editRotation(item)" class="text-blue-600 hover:text-blue-800 mr-2">编辑</button>
+                                    <button @click="deleteRotation(item)" class="text-red-600 hover:text-red-800">删除</button>
+                                </td>
+                            </tr>
+                            <tr v-if="capitalRotations.length === 0">
+                                <td colspan="9" class="text-center py-4 text-gray-500">还没有资金调动记录。先把一组卖出/买入流水关联起来。</td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+
+            <div class="bg-white p-6 rounded-lg shadow">
                 <h2 class="text-xl font-semibold mb-3 border-b pb-2">📌 最新持仓估值来源</h2>
                 <div class="overflow-x-auto">
                     <table class="min-w-full text-sm text-left">
@@ -1074,6 +1217,21 @@
                 performanceLoading: false,
                 performanceMessage: '',
                 performanceIsError: false,
+                capitalRotations: [],
+                rotationLoading: false,
+                rotationMessage: '',
+                rotationIsError: false,
+                rotationForm: {
+                    rotation_id: null,
+                    date: new Date().toISOString().split('T')[0],
+                    name: '',
+                    sourceText: '',
+                    targetText: '',
+                    sell_trade_uids: [],
+                    buy_trade_uids: [],
+                    status: 'ACTIVE',
+                    notes: ''
+                },
                 tradeForm: {
                     trade_date: new Date().toISOString().split('T')[0],
                     asset_code: '',
@@ -1240,6 +1398,24 @@
                 },
                 rebalancePreviewView() {
                     return this.buildEditableRebalancePreview(this.rebalancePreview);
+                },
+                rotationSellCandidates() {
+                    return this.trades
+                        .filter(item => String(item.side || '').toUpperCase() === 'SELL')
+                        .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
+                },
+                rotationBuyCandidates() {
+                    return this.trades
+                        .filter(item => String(item.side || '').toUpperCase() === 'BUY')
+                        .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
+                },
+                rotationSummary() {
+                    return {
+                        count: this.capitalRotations.length,
+                        exit: this.capitalRotations.reduce((sum, item) => sum + Number(item.exit_realized_pnl_cny || 0), 0),
+                        deploy: this.capitalRotations.reduce((sum, item) => sum + Number(item.deploy_unrealized_pnl_cny || 0), 0),
+                        total: this.capitalRotations.reduce((sum, item) => sum + Number(item.total_rotation_pnl_cny || 0), 0),
+                    };
                 },
                 availableGroupAssets() {
                     if (!this.selectedGroup) return this.tradeSelectableAssets;
@@ -1661,10 +1837,107 @@
                 },
                 async switchToPerformance() {
                     this.currentTab = 'performance';
+                    await Promise.all([this.loadTradeData(), this.loadCapitalRotations()]);
                     if (this.performanceRows.length === 0) {
                         await this.loadPerformanceData();
                     } else {
-                        this.$nextTick(this.drawPerformanceChart);
+                        this.$nextTick(() => {
+                            this.drawPerformanceChart();
+                            this.drawRotationChart();
+                        });
+                    }
+                },
+                splitCodeText(value) {
+                    return String(value || '')
+                        .split(',')
+                        .map(item => item.trim().toUpperCase())
+                        .filter(Boolean);
+                },
+                resetRotationForm() {
+                    this.rotationForm = {
+                        rotation_id: null,
+                        date: new Date().toISOString().split('T')[0],
+                        name: '',
+                        sourceText: '',
+                        targetText: '',
+                        sell_trade_uids: [],
+                        buy_trade_uids: [],
+                        status: 'ACTIVE',
+                        notes: ''
+                    };
+                    this.rotationMessage = '';
+                    this.rotationIsError = false;
+                },
+                editRotation(item) {
+                    this.rotationForm = {
+                        rotation_id: item.rotation_id,
+                        date: item.date || new Date().toISOString().split('T')[0],
+                        name: item.name || '',
+                        sourceText: (item.source_asset_codes || []).join(', '),
+                        targetText: (item.target_asset_codes || []).join(', '),
+                        sell_trade_uids: [...(item.sell_trade_uids || [])],
+                        buy_trade_uids: [...(item.buy_trade_uids || [])],
+                        status: item.status || 'ACTIVE',
+                        notes: item.notes || ''
+                    };
+                    this.rotationMessage = '';
+                    this.rotationIsError = false;
+                },
+                async loadCapitalRotations() {
+                    try {
+                        const res = await fetch('/api/capital-rotations');
+                        this.capitalRotations = res.ok ? await res.json() : [];
+                        this.$nextTick(this.drawRotationChart);
+                    } catch (e) {
+                        console.error('Failed to load capital rotations', e);
+                        this.capitalRotations = [];
+                    }
+                },
+                async saveRotation() {
+                    this.rotationLoading = true;
+                    this.rotationMessage = '';
+                    this.rotationIsError = false;
+                    try {
+                        const payload = {
+                            rotation_id: this.rotationForm.rotation_id,
+                            date: this.rotationForm.date,
+                            name: String(this.rotationForm.name || '').trim(),
+                            source_asset_codes: this.splitCodeText(this.rotationForm.sourceText),
+                            target_asset_codes: this.splitCodeText(this.rotationForm.targetText),
+                            sell_trade_uids: this.rotationForm.sell_trade_uids,
+                            buy_trade_uids: this.rotationForm.buy_trade_uids,
+                            status: this.rotationForm.status || 'ACTIVE',
+                            notes: String(this.rotationForm.notes || '').trim()
+                        };
+                        const res = await fetch('/api/capital-rotations', {
+                            method: 'POST',
+                            headers: {'Content-Type': 'application/json'},
+                            body: JSON.stringify(payload)
+                        });
+                        const result = await res.json();
+                        if (!res.ok) throw new Error(result.detail || '资金调动保存失败');
+                        this.rotationMessage = '资金调动已保存';
+                        await this.loadCapitalRotations();
+                        this.resetRotationForm();
+                    } catch (e) {
+                        this.rotationMessage = e.message || '资金调动保存失败';
+                        this.rotationIsError = true;
+                    } finally {
+                        this.rotationLoading = false;
+                    }
+                },
+                async deleteRotation(item) {
+                    if (!confirm(`确定要删除资金调动 ${item.name || item.rotation_id} 吗？`)) return;
+                    try {
+                        const res = await fetch(`/api/capital-rotations/${encodeURIComponent(item.rotation_id)}`, {method: 'DELETE'});
+                        const result = await res.json();
+                        if (!res.ok) throw new Error(result.detail || '删除失败');
+                        this.rotationMessage = '资金调动已删除';
+                        this.rotationIsError = false;
+                        await this.loadCapitalRotations();
+                    } catch (e) {
+                        this.rotationMessage = e.message || '删除失败';
+                        this.rotationIsError = true;
                     }
                 },
                 formatCny(value) {
@@ -1730,6 +2003,7 @@
                             current_price: Number(item.current_price || 0),
                             current_quantity: Number(item.current_quantity || 0),
                             target_weight: Number(item.target_pct || 0),
+                            ...(this.rebalanceOverrides[item.asset_code]?.suggested_quantity !== undefined ? { suggested_quantity: this.rebalanceOverrides[item.asset_code].suggested_quantity } : {}),
                         })),
                     };
                 },
@@ -1759,7 +2033,8 @@
                         const targetWeight = Number(item.target_weight_pct || 0) / 100;
                         const targetValue = targetTotalValue * targetWeight;
                         const deltaValue = targetValue - currentValue;
-                        const suggestedQuantity = Number(item.current_price || 0) > 0 ? Math.abs(deltaValue) / Number(item.current_price || 0) : 0;
+                        const computedQty = Number(item.current_price || 0) > 0 ? Math.abs(deltaValue) / Number(item.current_price || 0) : 0;
+                        const suggestedQuantity = this.readRebalanceOverride(item.asset_code, 'suggested_quantity', computedQty);
                         let side = 'HOLD';
                         if (deltaValue > 0.01 && suggestedQuantity > 0) side = 'BUY';
                         if (deltaValue < -0.01 && suggestedQuantity > 0) side = 'SELL';
@@ -2063,7 +2338,10 @@
                         if (this.performanceRows.length === 0) {
                             this.performanceMessage = '暂无交易流水，无法生成收益曲线。';
                         }
-                        this.$nextTick(this.drawPerformanceChart);
+                        this.$nextTick(() => {
+                            this.drawPerformanceChart();
+                            this.drawRotationChart();
+                        });
                     } catch (e) {
                         this.performanceRows = [];
                         this.performanceMessage = '网络错误';
@@ -2084,19 +2362,21 @@
                     const traces = [
                         {
                             x: dates,
-                            y: toWan(this.performanceRows.map(row => row.total_value_cny)),
-                            type: 'scatter',
-                            mode: 'lines+markers',
-                            name: '总市值(万CNY)',
-                            line: {color: '#2563eb', width: 3}
-                        },
-                        {
-                            x: dates,
                             y: toWan(this.performanceRows.map(row => row.net_pnl_cny)),
                             type: 'scatter',
                             mode: 'lines+markers',
+                            name: '总市值(万CNY)',
                             name: '净收益(万CNY)',
-                            line: {color: '#16a34a', width: 3}
+                            line: {color: '#0f766e', width: 4}
+                        },
+                        {
+                            x: dates,
+                            y: toWan(this.performanceRows.map(row => row.realized_pnl_cny)),
+                            type: 'scatter',
+                            mode: 'lines+markers',
+                            name: '净收益(万CNY)',
+                            name: '已实现(万CNY)',
+                            line: {color: '#16a34a', width: 2}
                         },
                         {
                             x: dates,
@@ -2104,23 +2384,66 @@
                             type: 'scatter',
                             mode: 'lines',
                             name: '未实现收益(万CNY)',
+                            name: '未实现(万CNY)',
                             line: {color: '#f59e0b', width: 2, dash: 'dot'}
                         },
                         {
                             x: dates,
-                            y: toWan(this.performanceRows.map(row => row.realized_pnl_cny)),
+                            y: toWan(this.performanceRows.map(row => row.total_fees_cny)).map(value => -Math.abs(value)),
                             type: 'scatter',
                             mode: 'lines',
                             name: '已实现收益(万CNY)',
-                            line: {color: '#7c3aed', width: 2, dash: 'dash'}
+                            name: '费用拖累(万CNY)',
+                            line: {color: '#dc2626', width: 2, dash: 'dot'}
                         }
                     ];
                     Plotly.newPlot(container, traces, {
                         title: this.performanceFreq === 'weekly' ? '周度收益曲线' : '日度收益曲线',
+                        title: this.performanceFreq === 'weekly' ? '周度收益归因' : '日度收益归因',
                         margin: {l: 60, r: 20, t: 50, b: 50},
                         yaxis: {title: '万元 CNY', zeroline: true},
                         xaxis: {title: '日期'},
                         hovermode: 'x unified',
+                        legend: {orientation: 'h', y: -0.2}
+                    }, {responsive: true});
+                },
+                drawRotationChart() {
+                    const container = document.getElementById('rotationChart');
+                    if (!container || typeof Plotly === 'undefined') return;
+                    if (!this.capitalRotations || this.capitalRotations.length === 0) {
+                        Plotly.purge(container);
+                        return;
+                    }
+                    const rows = [...this.capitalRotations]
+                        .sort((a, b) => Number(a.total_rotation_pnl_cny || 0) - Number(b.total_rotation_pnl_cny || 0))
+                        .slice(-12);
+                    const labels = rows.map(item => item.name || item.rotation_id);
+                    const toWan = value => Number((Number(value || 0) / 10000).toFixed(4));
+                    Plotly.newPlot(container, [
+                        {
+                            x: rows.map(item => toWan(item.exit_realized_pnl_cny)),
+                            y: labels,
+                            type: 'bar',
+                            orientation: 'h',
+                            name: '退出收益',
+                            marker: {color: '#2563eb'}
+                        },
+                        {
+                            x: rows.map(item => toWan(item.deploy_unrealized_pnl_cny)),
+                            y: labels,
+                            type: 'bar',
+                            orientation: 'h',
+                            name: '再部署收益',
+                            marker: {color: '#16a34a'}
+                        }
+                    ], {
+                        title: '资金调动收益贡献(万元 CNY)',
+                        barmode: 'relative',
+                        margin: {l: 140, r: 20, t: 50, b: 50},
+                        xaxis: {zeroline: true, gridcolor: '#e5e7eb'},
+                        yaxis: {automargin: true},
+                        plot_bgcolor: '#ffffff',
+                        paper_bgcolor: '#ffffff',
                         legend: {orientation: 'h', y: -0.2}
                     }, {responsive: true});
                 },
