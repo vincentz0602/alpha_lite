@@ -1,14 +1,13 @@
 from datetime import date
-from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from fastapi import APIRouter, HTTPException
-from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
 from agents.domain.catalog import supported_agents
 from agents.domain.prompts import get_all_prompts, get_prompt
 from agents.domain.service import agent_run_record_payload, agent_run_summary, run_agent
+from agents.domain.skills import supported_value_research_skills
 from storage.manager import StorageManager
 
 
@@ -86,6 +85,7 @@ def _agent_health_payload() -> Dict[str, Any]:
         "runtime": runtime,
         "blocked_inputs": ["insider_trades", "company_news"],
         "supported_agents": supported_agents(),
+        "supported_skills": supported_value_research_skills(),
         "provider_inputs": {
             "price_bars": True,
             "financial_metrics": True,
@@ -114,6 +114,12 @@ def get_agent_health():
 def get_agent_prompts():
     """Return all agent prompt definitions for online browsing (debug UI)."""
     return {"status": "success", "data": get_all_prompts()}
+
+
+@router.get("/api/agent/skills")
+def get_agent_skills():
+    """Return the deterministic skills available to composite agents."""
+    return {"status": "success", "data": supported_value_research_skills()}
 
 
 @router.get("/api/agent/prompts/{agent_id}")
@@ -163,10 +169,3 @@ def run_agent_mvp(payload: AgentRunRequest):
         _deps.fetch_price_bars,
     )
     return {"status": "success", "data": agent_run_record_payload(run_record)}
-
-
-@router.get("/agents", response_class=HTMLResponse)
-def get_agents_page():
-    page_path = Path(__file__).parent / "static" / "agents.html"
-    with open(page_path, "r", encoding="utf-8") as handle:
-        return handle.read()

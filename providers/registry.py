@@ -164,7 +164,7 @@ class ProviderRegistry:
             normalized = self._with_raw(result, price_kind=price_kind, sample_bucket=sample_bucket, sampled_at=sampled_at, downgrade_reason=downgrade_reason)
             normalized.raw["provider_symbol"] = provider_symbol
             store = self._historical_price_store
-            if store is not None and hasattr(store, "upsert_result"):
+            if price_kind == "close" and store is not None and hasattr(store, "upsert_result"):
                 store.upsert_result(symbol, market, as_of, price_kind, normalized, sample_bucket=sample_bucket, sampled_at=sampled_at)
             return normalized
         if price_kind == "close":

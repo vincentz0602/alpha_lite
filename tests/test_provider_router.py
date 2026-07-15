@@ -90,7 +90,7 @@ class ProviderRouterTests(unittest.TestCase):
         self.assertFalse(first.raw["from_historical"])
         self.assertTrue(second.raw["from_historical"])
 
-    def test_auto_live_reuses_existing_sample_bucket(self):
+    def test_auto_live_is_not_persisted_to_historical_csv(self):
         original_is_open = ProviderRegistry._is_us_market_open
         original_bucket = ProviderRegistry._sample_bucket
         try:
@@ -102,11 +102,12 @@ class ProviderRouterTests(unittest.TestCase):
 
             self.assertTrue(first.ok)
             self.assertTrue(second.ok)
-            self.assertEqual(self.provider.calls, 1)
+            self.assertEqual(self.provider.calls, 2)
             self.assertEqual(first.raw["price_kind"], "live")
             self.assertEqual(second.raw["price_kind"], "live")
             self.assertFalse(first.raw["from_historical"])
-            self.assertTrue(second.raw["from_historical"])
+            self.assertFalse(second.raw["from_historical"])
+            self.assertEqual(self.store.row_count(), 0)
         finally:
             ProviderRegistry._is_us_market_open = original_is_open
             ProviderRegistry._sample_bucket = original_bucket

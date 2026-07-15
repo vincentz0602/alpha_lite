@@ -1,6 +1,6 @@
-"""Agent orchestrator — runs agents and combines results.
+"""Agent orchestrator — runs skill-driven agents and combines results.
 
-Mirrors ai-hedge-fund's pattern:
+Execution pattern:
   1. Build a snapshot of current data for each ticker
   2. Instantiate AgentContext with data + fetch helpers
   3. Dispatch to each agent's run(ctx) function
@@ -22,6 +22,8 @@ def run_agents(
     period: str,
     selected_agents: Optional[List[str]],
     snapshot: Dict[str, Any],
+    user_question: str = "",
+    conversation: Optional[List[Dict[str, Any]]] = None,
     fetch_financial_metrics: Optional[Callable] = None,
     fetch_line_items: Optional[Callable] = None,
     fetch_market_cap: Optional[Callable] = None,
@@ -38,6 +40,8 @@ def run_agents(
         symbol=symbol,
         end_date=end_date,
         period=period,
+        user_question=str(user_question or ""),
+        conversation=list(conversation or []),
         snapshot=snapshot,
         fetch_financial_metrics=fetch_financial_metrics,
         fetch_line_items=fetch_line_items,

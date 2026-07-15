@@ -54,7 +54,7 @@ class FMPClient:
         "cash_flow_statement": "现金流量表：经营现金流、资本开支、自由现金流、回购、股息等",
         "key_metrics": "关键指标：ROIC、ROE、每股收入、每股现金流、估值倍数等",
         "ratios": "财务比率：估值、利润率、周转率、流动性、杠杆和 per-share 指标等",
-        "ratios_ttm": "TTM 财务比率：适合 ai-hedge-fund financial metrics 的 ttm 模式",
+        "ratios_ttm": "TTM 财务比率：适合滚动十二个月的 financial metrics 模式",
         "financial_growth": "财务增长：收入、净利、EPS、现金流、股息等增长率",
         "analyst_estimates": "分析师预测：未来收入、EBITDA、EBIT、净利、EPS 等估计",
         "discounted_cash_flow": "FMP 官方 DCF 估值结果，如 DCF 价值、股价等",

@@ -71,6 +71,213 @@
         </div>
 
         <!-- 选项卡 -->
+        <section class="mb-6 rounded-2xl border border-slate-200 bg-slate-950 p-5 md:p-7 text-white shadow-xl">
+            <div class="flex flex-col md:flex-row md:items-end md:justify-between gap-3 mb-4">
+                <div>
+                    <div class="text-xs font-bold tracking-[0.2em] text-cyan-300 uppercase">Alpha Command</div>
+                    <h2 class="text-2xl font-bold mt-1">用一句话管理你的资产</h2>
+                    <p class="text-sm text-slate-300 mt-1">先生成结构化草稿和影响预览；只有确认后才会写入 {{ runtimeMode === 'debug' ? 'Debug' : '正式' }} 数据。</p>
+                </div>
+                <span class="self-start rounded-full px-3 py-1 text-xs font-bold" :class="runtimeMode === 'debug' ? 'bg-amber-400 text-amber-950' : 'bg-emerald-400 text-emerald-950'">{{ runtimeMode === 'debug' ? 'DEBUG 沙盒' : 'LIVE 正式数据' }}</span>
+            </div>
+            <form @submit.prevent="parseCommand" class="flex flex-col md:flex-row gap-3">
+                <input v-model.trim="commandText" :disabled="commandLoading" class="flex-1 rounded-xl border border-slate-600 bg-slate-900 px-4 py-3 text-white placeholder-slate-500 focus:border-cyan-400 focus:outline-none" placeholder="例如：今天以86.5美元买入10股PDD，佣金1美元，理由：恢复目标仓位">
+                <button :disabled="commandLoading || !commandText" class="rounded-xl bg-cyan-400 px-6 py-3 font-bold text-slate-950 hover:bg-cyan-300 disabled:opacity-50">{{ commandLoading ? '正在理解…' : '生成操作草稿' }}</button>
+            </form>
+            <div v-if="commandMessage" class="mt-3 rounded-lg px-3 py-2 text-sm" :class="commandIsError ? 'bg-red-950 text-red-200' : 'bg-emerald-950 text-emerald-200'">{{ commandMessage }}</div>
+            <div v-if="commandStreamActive || commandReasoning || commandFinalStream" class="mt-4 grid grid-cols-1 md:grid-cols-2 gap-3">
+                <div class="rounded-xl border border-violet-700 bg-slate-900 p-4">
+                    <div class="flex items-center justify-between"><span class="text-xs font-bold text-violet-300">DeepSeek Reasoning Stream</span><span v-if="commandStreamActive" class="animate-pulse text-xs text-violet-400">实时生成中</span></div>
+                    <pre class="mt-3 max-h-64 overflow-auto whitespace-pre-wrap text-xs leading-relaxed text-slate-300">{{ commandReasoning || '等待推理内容…' }}</pre>
+                </div>
+                <div class="rounded-xl border border-cyan-700 bg-slate-900 p-4">
+                    <div class="flex items-center justify-between"><span class="text-xs font-bold text-cyan-300">Final JSON Stream</span><span class="text-xs text-slate-500">{{ commandStreamStage }}</span></div>
+                    <pre class="mt-3 max-h-64 overflow-auto whitespace-pre-wrap text-xs leading-relaxed text-slate-300">{{ commandFinalStream || '等待最终结构化结果…' }}</pre>
+                </div>
+            </div>
+            <div v-if="commandResult && commandResult.intent === 'unknown'" class="mt-5 rounded-xl border border-violet-300 bg-violet-50 p-5 text-slate-800 shadow-inner">
+                <div class="flex items-start justify-between gap-4">
+                    <div>
+                        <div class="text-xs font-bold tracking-wider text-violet-700">DEBUG · 未接入意图</div>
+                        <div class="mt-2 text-xl font-bold">{{ commandResult.recognition.candidate_intent || 'unclassified_asset_request' }}</div>
+                        <div class="mt-2 text-sm leading-relaxed text-slate-700">{{ commandResult.recognition.interpretation }}</div>
+                    </div>
+                    <button @click="commandResult = null" class="text-slate-400 hover:text-slate-700">关闭</button>
+                </div>
+                <div class="mt-4 grid grid-cols-1 md:grid-cols-3 gap-3">
+                    <div class="rounded-lg bg-white p-3"><div class="text-xs text-slate-500">置信度</div><div class="font-bold">{{ (Number(commandResult.recognition.confidence || 0) * 100).toFixed(0) }}%</div></div>
+                    <div class="rounded-lg bg-white p-3"><div class="text-xs text-slate-500">解析器</div><div class="font-bold">{{ commandResult.recognition.parser }}</div></div>
+                    <div class="rounded-lg bg-white p-3"><div class="text-xs text-slate-500">执行状态</div><div class="font-bold text-violet-700">未路由 / 未写入</div></div>
+                </div>
+                <div class="mt-3 rounded-lg bg-white p-3 text-sm"><span class="font-bold">判断理由：</span>{{ commandResult.recognition.reason || '模型未提供理由' }}</div>
+                <div v-if="commandResult.clarification" class="mt-3 rounded-lg border border-violet-200 bg-white p-3">
+                    <div class="font-bold text-violet-800">{{ commandResult.clarification.question }}</div>
+                    <div class="mt-2 flex flex-wrap gap-2">
+                        <button v-for="option in commandResult.clarification.options" :key="option.asset_code" @click="commandText = `${commandText}，${option.market} ${option.asset_code}`; parseCommand()" class="rounded-lg border border-violet-300 px-3 py-2 text-xs font-bold text-violet-700 hover:bg-violet-50">{{ option.market }} · {{ option.asset_code }}{{ option.in_portfolio ? ' · 当前持仓' : '' }}</button>
+                    </div>
+                </div>
+                <details class="mt-3 rounded-lg bg-slate-950 p-3 text-xs text-slate-200">
+                    <summary class="cursor-pointer font-bold text-violet-300">查看 DeepSeek 结构化输出</summary>
+                    <pre class="mt-3 overflow-auto whitespace-pre-wrap">{{ JSON.stringify(commandResult.recognition.debug && commandResult.recognition.debug.model_output ? commandResult.recognition.debug.model_output : commandResult.recognition, null, 2) }}</pre>
+                </details>
+            </div>
+            <div v-if="commandResult && commandResult.analysis" class="mt-5 rounded-xl bg-white p-5 text-slate-800 shadow-inner">
+                <div class="flex items-start justify-between gap-4">
+                    <div><div class="text-xs font-bold text-cyan-700">{{ commandResult.intent === 'asset_distribution_analysis' ? '资产分布分析' : '资产查询' }}</div><div class="mt-2 text-lg font-bold leading-relaxed">{{ commandResult.analysis.answer }}</div></div>
+                    <button @click="commandResult = null" class="text-slate-400 hover:text-slate-700">关闭</button>
+                </div>
+                <div class="mt-4 grid grid-cols-2 md:grid-cols-4 gap-3 rounded-xl bg-slate-50 p-4">
+                    <div><div class="text-xs text-slate-500">资产数量</div><div class="font-bold">{{ commandResult.analysis.summary.asset_count }}</div></div>
+                    <div><div class="text-xs text-slate-500">资产市值</div><div class="font-bold">{{ Number(commandResult.analysis.summary.selected_value_cny || 0).toLocaleString() }} 元</div></div>
+                    <div><div class="text-xs text-slate-500">组合占比</div><div class="font-bold">{{ Number(commandResult.analysis.summary.allocation_pct || 0).toFixed(2) }}%</div></div>
+                    <div><div class="text-xs text-slate-500">累计盈亏</div><div class="font-bold" :class="commandResult.analysis.summary.total_pnl_cny >= 0 ? 'text-emerald-600' : 'text-red-600'">{{ Number(commandResult.analysis.summary.total_pnl_cny || 0).toLocaleString() }} 元</div></div>
+                </div>
+                <div class="mt-3 text-xs text-slate-500">统计口径：{{ commandResult.analysis.definition }} · 解析器：{{ commandResult.recognition.parser }}</div>
+            </div>
+            <div v-if="commandResult && commandResult.intent === 'copilot_action_result'" class="mt-5 rounded-xl bg-white p-5 text-slate-800 shadow-inner">
+                <div class="flex items-start justify-between gap-4">
+                    <div><div class="text-xs font-bold tracking-wider text-cyan-700">STRICT ACTION RESULT</div><div class="mt-2 text-xl font-bold">{{ commandResult.status }}</div><div class="mt-1 text-sm text-slate-500">请求 {{ commandResult.request_id }}</div></div>
+                    <button @click="commandResult = null" class="text-slate-400 hover:text-slate-700">关闭</button>
+                </div>
+                <div class="mt-4 space-y-2">
+                    <div v-for="action in commandResult.actions" :key="action.action_id" class="rounded-lg border border-slate-200 bg-slate-50 p-3">
+                        <div class="flex flex-wrap items-center justify-between gap-2"><span class="font-bold text-slate-900">{{ action.tool_name }}</span><span class="rounded-full bg-slate-200 px-2 py-1 text-xs font-bold">{{ action.execution_status }}</span></div>
+                        <div class="mt-1 text-xs text-slate-500">{{ action.action_type }} · {{ action.reason_code || '-' }} · {{ action.result_ref || '无结果引用' }}</div>
+                        <div v-if="action.tool_name === 'system.request_clarification'" class="mt-2 rounded-lg bg-amber-50 p-2 text-sm font-bold text-amber-800">需要补充：{{ (action.arguments.required_slots || []).join('、') }}（{{ action.arguments.question_code }}）</div>
+                    </div>
+                </div>
+                <div v-if="strictAttributionResult" class="mt-4 overflow-hidden rounded-xl border" :class="strictAttributionResult.status === 'PARTIAL_COVERAGE' ? 'border-amber-300 bg-amber-50' : 'border-emerald-200 bg-emerald-50'">
+                    <div class="p-4 md:p-5">
+                        <div class="flex flex-col gap-3 md:flex-row md:items-start md:justify-between">
+                            <div>
+                                <div class="text-xs font-bold tracking-wider" :class="strictAttributionResult.status === 'PARTIAL_COVERAGE' ? 'text-amber-700' : 'text-emerald-700'">
+                                    {{ strictAttributionResult.status === 'PARTIAL_COVERAGE' ? '数据覆盖不足' : '投资收益' }}
+                                </div>
+                                <div class="mt-1 text-lg font-bold text-slate-900">
+                                    {{ strictAttributionResult.status === 'PARTIAL_COVERAGE' ? '暂时无法准确计算全年收益' : `${strictAttributionResult.start} 至 ${strictAttributionResult.end}` }}
+                                </div>
+                                <div v-if="strictAttributionResult.status === 'PARTIAL_COVERAGE'" class="mt-1 text-sm leading-relaxed text-amber-900">
+                                    请求区间是 {{ strictAttributionResult.requested_start }} 至 {{ strictAttributionResult.requested_end }}，但估值快照从 {{ strictAttributionResult.start }} 才开始。下面只展示可验证区间，不能当作全年收益。
+                                </div>
+                            </div>
+                            <div class="rounded-lg bg-white px-4 py-3 text-right shadow-sm">
+                                <div class="text-xs text-slate-500">{{ strictAttributionResult.start }} 至 {{ strictAttributionResult.end }} 投资收益</div>
+                                <div class="mt-1 text-2xl font-bold" :class="Number(strictAttributionResult.investment_return_cny || 0) >= 0 ? 'text-emerald-600' : 'text-red-600'">{{ signedCny(strictAttributionResult.investment_return_cny) }}</div>
+                                <div class="text-sm font-bold" :class="Number(strictAttributionResult.investment_return_pct ?? strictAttributionResult.change_pct ?? 0) >= 0 ? 'text-emerald-600' : 'text-red-600'">{{ signedAmount(strictAttributionResult.investment_return_pct ?? strictAttributionResult.change_pct) }}%</div>
+                            </div>
+                        </div>
+                        <div class="mt-4 grid grid-cols-2 gap-3 md:grid-cols-3">
+                            <div class="rounded-lg bg-white p-3"><div class="text-xs text-slate-500">市场价格</div><div class="mt-1 font-bold" :class="Number(strictAttributionResult.components.market || 0) >= 0 ? 'text-emerald-600' : 'text-red-600'">{{ signedCny(strictAttributionResult.components.market) }}</div><div class="mt-1 text-[11px] text-slate-400">已实现 {{ signedCny(strictAttributionResult.components.market_realized) }} · 未实现 {{ signedCny(strictAttributionResult.components.market_unrealized) }}</div></div>
+                            <div class="rounded-lg bg-white p-3"><div class="text-xs text-slate-500">汇率影响</div><div class="mt-1 font-bold" :class="Number(strictAttributionResult.components.fx || 0) >= 0 ? 'text-emerald-600' : 'text-red-600'">{{ signedCny(strictAttributionResult.components.fx) }}</div></div>
+                            <div class="rounded-lg bg-white p-3"><div class="text-xs text-slate-500">分红</div><div class="mt-1 font-bold" :class="Number(strictAttributionResult.components.dividend || 0) >= 0 ? 'text-emerald-600' : 'text-red-600'">{{ signedCny(strictAttributionResult.components.dividend) }}</div></div>
+                            <div class="rounded-lg bg-white p-3"><div class="text-xs text-slate-500">利息</div><div class="mt-1 font-bold" :class="Number(strictAttributionResult.components.interest || 0) >= 0 ? 'text-emerald-600' : 'text-red-600'">{{ signedCny(strictAttributionResult.components.interest) }}</div></div>
+                            <div class="rounded-lg bg-white p-3"><div class="text-xs text-slate-500">费用与税费</div><div class="mt-1 font-bold" :class="Number(strictAttributionResult.components.fees_tax || 0) >= 0 ? 'text-emerald-600' : 'text-red-600'">{{ signedCny(strictAttributionResult.components.fees_tax) }}</div></div>
+                            <div class="rounded-lg bg-white p-3"><div class="text-xs text-slate-500">外部净入金（不计收益）</div><div class="mt-1 font-bold text-slate-700">{{ signedCny(strictAttributionResult.components.external_cashflow) }}</div></div>
+                        </div>
+                        <div class="mt-3 text-xs text-slate-500">口径：{{ strictAttributionResult.definition }}</div>
+                    </div>
+                </div>
+                <div v-else-if="strictPrimaryResult && strictPrimaryResult.status === 'SNAPSHOT_UNAVAILABLE'" class="mt-4 rounded-xl border border-amber-300 bg-amber-50 p-4 text-amber-900">
+                    <div class="font-bold">暂时无法计算这段时间的收益</div>
+                    <div class="mt-1 text-sm">缺少所需估值快照。当前可用范围：{{ (strictPrimaryResult.coverage && strictPrimaryResult.coverage.earliest_available) || '-' }} 至 {{ (strictPrimaryResult.coverage && strictPrimaryResult.coverage.latest_available) || '-' }}。</div>
+                </div>
+                <details class="mt-4 rounded-lg bg-slate-950 p-3 text-xs text-slate-200"><summary class="cursor-pointer font-bold text-cyan-300">查看确定性工具结果</summary><pre class="mt-3 max-h-96 overflow-auto whitespace-pre-wrap">{{ JSON.stringify(commandResult.results, null, 2) }}</pre></details>
+            </div>
+
+            <details v-if="commandDebug" open class="mt-4 rounded-xl border border-cyan-800 bg-slate-900 p-4 text-xs text-slate-200">
+                <summary class="cursor-pointer font-bold text-cyan-300">解析 Debug · {{ commandDebug.flow || commandDebug.candidate_intent || commandDebug.intent }}</summary>
+                <div class="mt-4 grid grid-cols-2 md:grid-cols-4 gap-3">
+                    <div><div class="text-slate-500">Speech act</div><div class="font-bold text-white">{{ commandDebug.speech_act || '-' }}</div></div>
+                    <div><div class="text-slate-500">Domain</div><div class="font-bold text-white">{{ commandDebug.domain || '-' }}</div></div>
+                    <div><div class="text-slate-500">Flow</div><div class="font-bold text-white">{{ commandDebug.flow || '-' }}</div></div>
+                    <div><div class="text-slate-500">Capability</div><div class="font-bold text-white">{{ commandDebug.capability ? commandDebug.capability.status : '-' }}</div></div>
+                </div>
+                <div v-if="commandDebug.decision_trace" class="mt-4 space-y-2 rounded-lg bg-slate-950 p-3">
+                    <div><span class="font-bold text-cyan-300">识别线索：</span>{{ (commandDebug.decision_trace.recognized_cues || []).join('；') || '-' }}</div>
+                    <div><span class="font-bold text-cyan-300">选择依据：</span>{{ commandDebug.decision_trace.selected_because || '-' }}</div>
+                    <div><span class="font-bold text-cyan-300">假设：</span>{{ (commandDebug.decision_trace.assumptions || []).join('；') || '无' }}</div>
+                    <div v-for="item in (commandDebug.decision_trace.alternatives_rejected || [])" :key="JSON.stringify(item)"><span class="font-bold text-cyan-300">排除 {{ item.flow }}：</span>{{ item.reason }}</div>
+                    <div v-for="item in (commandDebug.decision_trace.resolvers || [])" :key="item.resolver"><span class="font-bold text-cyan-300">{{ item.resolver }} Resolver：</span>{{ item.status }} · {{ item.source || '-' }}<span v-if="item.selected"> · {{ item.selected.asset_code }} · {{ item.selected.in_portfolio ? '当前持仓' : '非持仓' }}</span></div>
+                </div>
+                <div v-if="commandDebug.candidate_flows && commandDebug.candidate_flows.length" class="mt-3"><span class="font-bold text-cyan-300">候选 Flow：</span>{{ JSON.stringify(commandDebug.candidate_flows) }}</div>
+                <div v-if="commandDebug.commands && commandDebug.commands.length" class="mt-3"><span class="font-bold text-cyan-300">Commands：</span><pre class="mt-2 overflow-auto whitespace-pre-wrap">{{ JSON.stringify(commandDebug.commands, null, 2) }}</pre></div>
+                <details class="mt-3 border-t border-slate-700 pt-3">
+                    <summary class="cursor-pointer font-bold text-slate-400">完整标准化结果</summary>
+                    <pre class="mt-3 max-h-96 overflow-auto whitespace-pre-wrap">{{ JSON.stringify(commandDebug, null, 2) }}</pre>
+                </details>
+                <div class="mt-3 text-[11px] text-slate-500">这里展示可审计决策轨迹，不包含模型隐藏思考链。</div>
+            </details>
+
+            <div v-if="pendingCommand" class="mt-5 rounded-xl bg-white p-5 text-slate-800 shadow-inner">
+                <div class="flex flex-col md:flex-row md:items-center md:justify-between gap-2 border-b border-slate-200 pb-4">
+                    <div><div class="text-xs font-bold text-slate-500">待确认 · {{ pendingCommand.intent }}</div><div class="text-lg font-bold mt-1">{{ commandDraftTitle(pendingCommand) }}</div></div>
+                    <div class="text-xs text-slate-500">版本 {{ pendingCommand.version }} · 30分钟内有效</div>
+                </div>
+                <div v-if="pendingCommand.intent === 'trade.create'" class="grid grid-cols-2 md:grid-cols-4 gap-3 mt-4">
+                    <label class="text-xs font-bold text-slate-500">证券代码<input v-model.trim="pendingCommand.draft.asset_code" class="mt-1 w-full rounded-lg border p-2 text-sm font-normal text-slate-900"></label>
+                    <label class="text-xs font-bold text-slate-500">名称<input v-model.trim="pendingCommand.draft.asset_name" class="mt-1 w-full rounded-lg border p-2 text-sm font-normal text-slate-900"></label>
+                    <label class="text-xs font-bold text-slate-500">方向<select v-model="pendingCommand.draft.side" class="mt-1 w-full rounded-lg border p-2 text-sm font-normal text-slate-900"><option value="BUY">买入</option><option value="SELL">卖出</option></select></label>
+                    <label class="text-xs font-bold text-slate-500">日期<input type="date" v-model="pendingCommand.draft.trade_date" class="mt-1 w-full rounded-lg border p-2 text-sm font-normal text-slate-900"></label>
+                    <label class="text-xs font-bold text-slate-500">数量<input type="number" min="0" step="any" v-model.number="pendingCommand.draft.quantity" class="mt-1 w-full rounded-lg border p-2 text-sm font-normal text-slate-900"></label>
+                    <label class="text-xs font-bold text-slate-500">成交价<input type="number" min="0" step="any" v-model.number="pendingCommand.draft.price" class="mt-1 w-full rounded-lg border p-2 text-sm font-normal text-slate-900"></label>
+                    <label class="text-xs font-bold text-slate-500">币种<select v-model="pendingCommand.draft.currency" class="mt-1 w-full rounded-lg border p-2 text-sm font-normal text-slate-900"><option>CNY</option><option>HKD</option><option>USD</option></select></label>
+                    <label class="text-xs font-bold text-slate-500">市场<select v-model="pendingCommand.draft.market" class="mt-1 w-full rounded-lg border p-2 text-sm font-normal text-slate-900"><option>A股</option><option>港股</option><option>美股</option></select></label>
+                    <label class="text-xs font-bold text-slate-500">佣金<input type="number" min="0" step="any" v-model.number="pendingCommand.draft.fee" class="mt-1 w-full rounded-lg border p-2 text-sm font-normal text-slate-900"></label>
+                    <label class="text-xs font-bold text-slate-500">税费<input type="number" min="0" step="any" v-model.number="pendingCommand.draft.tax" class="mt-1 w-full rounded-lg border p-2 text-sm font-normal text-slate-900"></label>
+                    <label class="col-span-2 text-xs font-bold text-slate-500">投资理由 / 备注<input v-model.trim="pendingCommand.draft.notes" class="mt-1 w-full rounded-lg border p-2 text-sm font-normal text-slate-900"></label>
+                </div>
+                <div v-else-if="pendingCommand.intent === 'cashflow.dividend.create'" class="grid grid-cols-2 md:grid-cols-4 gap-3 mt-4">
+                    <label class="text-xs font-bold text-slate-500">资产代码<input v-model.trim="pendingCommand.draft.asset_code" class="mt-1 w-full rounded-lg border p-2 text-sm font-normal text-slate-900"></label>
+                    <label class="text-xs font-bold text-slate-500">资产名称<input v-model.trim="pendingCommand.draft.asset_name" class="mt-1 w-full rounded-lg border p-2 text-sm font-normal text-slate-900"></label>
+                    <label class="text-xs font-bold text-slate-500">到账日期<input type="date" v-model="pendingCommand.draft.payment_date" class="mt-1 w-full rounded-lg border p-2 text-sm font-normal text-slate-900"></label>
+                    <label class="text-xs font-bold text-slate-500">币种<select v-model="pendingCommand.draft.currency" class="mt-1 w-full rounded-lg border p-2 text-sm font-normal text-slate-900"><option>CNY</option><option>HKD</option><option>USD</option></select></label>
+                    <label class="text-xs font-bold text-slate-500">金额口径<select v-model="pendingCommand.draft.amount_basis" class="mt-1 w-full rounded-lg border p-2 text-sm font-normal text-slate-900"><option value="per_share">每股 / 每份</option><option value="total">总金额</option></select></label>
+                    <label v-if="pendingCommand.draft.amount_basis === 'per_share'" class="text-xs font-bold text-slate-500">每股 / 每份分红<input type="number" min="0" step="any" v-model.number="pendingCommand.draft.per_share_amount" class="mt-1 w-full rounded-lg border p-2 text-sm font-normal text-slate-900"></label>
+                    <label v-if="pendingCommand.draft.amount_basis === 'per_share'" class="text-xs font-bold text-slate-500">对应持有数量<input type="number" min="0" step="any" v-model.number="pendingCommand.draft.quantity" class="mt-1 w-full rounded-lg border p-2 text-sm font-normal text-slate-900"></label>
+                    <label v-else class="text-xs font-bold text-slate-500">分红总额<input type="number" min="0" step="any" v-model.number="pendingCommand.draft.gross_amount" class="mt-1 w-full rounded-lg border p-2 text-sm font-normal text-slate-900"></label>
+                    <label class="text-xs font-bold text-slate-500">税费<input type="number" min="0" step="any" v-model.number="pendingCommand.draft.tax" class="mt-1 w-full rounded-lg border p-2 text-sm font-normal text-slate-900"></label>
+                    <label class="text-xs font-bold text-slate-500">兑人民币汇率<input type="number" min="0" step="any" v-model.number="pendingCommand.draft.fx_rate" class="mt-1 w-full rounded-lg border p-2 text-sm font-normal text-slate-900"></label>
+                    <label class="col-span-2 text-xs font-bold text-slate-500">备注<input v-model.trim="pendingCommand.draft.notes" class="mt-1 w-full rounded-lg border p-2 text-sm font-normal text-slate-900"></label>
+                </div>
+                <div v-else class="grid grid-cols-2 md:grid-cols-4 gap-3 mt-4">
+                    <label class="text-xs font-bold text-slate-500">类型<select v-model="pendingCommand.draft.type" class="mt-1 w-full rounded-lg border p-2 text-sm font-normal text-slate-900"><option value="interest">利息</option><option value="deposit">外部入金</option><option value="withdrawal">外部出金</option></select></label>
+                    <label class="text-xs font-bold text-slate-500">到账日期<input type="date" v-model="pendingCommand.draft.date" class="mt-1 w-full rounded-lg border p-2 text-sm font-normal text-slate-900"></label>
+                    <label class="text-xs font-bold text-slate-500">金额<input type="number" min="0" step="any" v-model.number="pendingCommand.draft.amount" class="mt-1 w-full rounded-lg border p-2 text-sm font-normal text-slate-900"></label>
+                    <label class="text-xs font-bold text-slate-500">币种<select v-model="pendingCommand.draft.currency" class="mt-1 w-full rounded-lg border p-2 text-sm font-normal text-slate-900"><option>CNY</option><option>HKD</option><option>USD</option></select></label>
+                    <label class="text-xs font-bold text-slate-500">税费<input type="number" min="0" step="any" v-model.number="pendingCommand.draft.tax" class="mt-1 w-full rounded-lg border p-2 text-sm font-normal text-slate-900"></label>
+                    <label class="text-xs font-bold text-slate-500">兑人民币汇率<input type="number" min="0" step="any" v-model.number="pendingCommand.draft.fx_rate" class="mt-1 w-full rounded-lg border p-2 text-sm font-normal text-slate-900"></label>
+                    <label class="text-xs font-bold text-slate-500">资产 / 账户代码<input v-model.trim="pendingCommand.draft.asset_code" class="mt-1 w-full rounded-lg border p-2 text-sm font-normal text-slate-900"></label>
+                    <label class="col-span-2 text-xs font-bold text-slate-500">备注<input v-model.trim="pendingCommand.draft.notes" class="mt-1 w-full rounded-lg border p-2 text-sm font-normal text-slate-900"></label>
+                </div>
+                <div v-if="pendingCommand.preview && pendingCommand.intent === 'trade.create'" class="mt-4 grid grid-cols-2 md:grid-cols-4 gap-3 rounded-xl bg-slate-50 p-4">
+                    <div><div class="text-xs text-slate-500">当前持仓</div><div class="font-bold">{{ pendingCommand.preview.position_before }}</div></div>
+                    <div><div class="text-xs text-slate-500">操作后持仓</div><div class="font-bold">{{ pendingCommand.preview.position_after }}</div></div>
+                    <div><div class="text-xs text-slate-500">成交金额</div><div class="font-bold">{{ Number(pendingCommand.preview.gross_local || 0).toLocaleString() }} {{ pendingCommand.preview.currency }}</div></div>
+                    <div><div class="text-xs text-slate-500">现金变化</div><div class="font-bold" :class="pendingCommand.preview.cash_change_local >= 0 ? 'text-emerald-600' : 'text-red-600'">{{ Number(pendingCommand.preview.cash_change_local || 0).toLocaleString() }} {{ pendingCommand.preview.currency }}</div></div>
+                </div>
+                <div v-if="pendingCommand.preview && pendingCommand.intent === 'cashflow.dividend.create'" class="mt-4 grid grid-cols-2 md:grid-cols-4 gap-3 rounded-xl bg-emerald-50 p-4">
+                    <div><div class="text-xs text-slate-500">分红口径</div><div class="font-bold">{{ pendingCommand.preview.amount_basis === 'per_share' ? '每股 / 每份' : '总金额' }}</div></div>
+                    <div><div class="text-xs text-slate-500">税前分红</div><div class="font-bold">{{ Number(pendingCommand.preview.gross_local || 0).toLocaleString() }} {{ pendingCommand.preview.currency }}</div></div>
+                    <div><div class="text-xs text-slate-500">税费</div><div class="font-bold text-amber-700">{{ Number(pendingCommand.preview.tax_local || 0).toLocaleString() }} {{ pendingCommand.preview.currency }}</div></div>
+                    <div><div class="text-xs text-slate-500">税后到账</div><div class="font-bold text-emerald-700">{{ Number(pendingCommand.preview.net_local || 0).toLocaleString() }} {{ pendingCommand.preview.currency }}</div></div>
+                    <div class="col-span-2"><div class="text-xs text-slate-500">折合人民币净收益</div><div class="text-xl font-bold text-emerald-700">{{ Number(pendingCommand.preview.net_cny || 0).toLocaleString() }} 元</div></div>
+                </div>
+                <div v-if="pendingCommand.preview && (pendingCommand.intent === 'cashflow.interest.create' || pendingCommand.intent === 'cashflow.external.create')" class="mt-4 grid grid-cols-2 md:grid-cols-4 gap-3 rounded-xl bg-emerald-50 p-4">
+                    <div><div class="text-xs text-slate-500">现金流类型</div><div class="font-bold">{{ pendingCommand.preview.type }}</div></div>
+                    <div><div class="text-xs text-slate-500">税前金额</div><div class="font-bold">{{ Number(pendingCommand.preview.gross_local || 0).toLocaleString() }} {{ pendingCommand.preview.currency }}</div></div>
+                    <div><div class="text-xs text-slate-500">税费</div><div class="font-bold text-amber-700">{{ Number(pendingCommand.preview.tax_local || 0).toLocaleString() }} {{ pendingCommand.preview.currency }}</div></div>
+                    <div><div class="text-xs text-slate-500">税后金额</div><div class="font-bold text-emerald-700">{{ Number(pendingCommand.preview.net_cny || 0).toLocaleString() }} 元</div></div>
+                </div>
+                <div v-for="warning in (pendingCommand.preview.warnings || [])" :key="warning" class="mt-3 rounded-lg bg-amber-100 px-3 py-2 text-sm font-bold text-amber-800">{{ warning }}</div>
+                <div v-if="pendingCommand.preview.missing_fields && pendingCommand.preview.missing_fields.length" class="mt-3 rounded-lg bg-blue-50 px-3 py-2 text-sm font-bold text-blue-800">请补充：{{ pendingCommand.preview.missing_fields.join('、') }}，然后重新校验预览。</div>
+                <div class="mt-4 flex flex-wrap justify-end gap-2">
+                    <button @click="cancelCommand" type="button" class="rounded-lg border border-slate-300 px-4 py-2 text-sm font-bold hover:bg-slate-50">取消</button>
+                    <button @click="updateCommand" :disabled="commandLoading" type="button" class="rounded-lg border border-cyan-600 px-4 py-2 text-sm font-bold text-cyan-700 hover:bg-cyan-50 disabled:opacity-50">重新校验预览</button>
+                    <button @click="confirmCommand" :disabled="commandLoading || !pendingCommand.preview.can_execute" type="button" class="rounded-lg bg-slate-950 px-5 py-2 text-sm font-bold text-white hover:bg-slate-800 disabled:opacity-40">确认并记录</button>
+                </div>
+            </div>
+        </section>
+
         <div class="mb-4 border-b border-gray-200">
             <ul class="flex flex-wrap -mb-px text-sm font-medium text-center">
                 <li class="mr-2">
@@ -92,12 +299,39 @@
                     <button @click="switchToPerformance" :class="currentTab === 'performance' ? 'inline-block p-4 text-blue-600 border-b-2 border-blue-600 rounded-t-lg active bg-gray-100' : 'inline-block p-4 border-b-2 border-transparent rounded-t-lg hover:text-gray-600 hover:border-gray-300'">📈 收益复盘</button>
                 </li>
                 <li class="mr-2">
-                    <a href="/returns" class="inline-block p-4 border-b-2 border-transparent rounded-t-lg hover:text-gray-600 hover:border-gray-300">💹 当前收益</a>
+                    <button @click="switchToIncome" :class="currentTab === 'income' ? 'inline-block p-4 text-emerald-600 border-b-2 border-emerald-600 rounded-t-lg active bg-gray-100' : 'inline-block p-4 border-b-2 border-transparent rounded-t-lg hover:text-gray-600 hover:border-gray-300'">💰 年度收益账本</button>
                 </li>
                 <li class="mr-2">
-                    <a href="/agents" class="inline-block p-4 border-b-2 border-transparent rounded-t-lg hover:text-gray-600 hover:border-gray-300">🧠 Agent 页面</a>
+                    <a href="/returns" class="inline-block p-4 border-b-2 border-transparent rounded-t-lg hover:text-gray-600 hover:border-gray-300">💹 当前收益</a>
                 </li>
             </ul>
+        </div>
+
+        <div v-show="currentTab === 'income'" class="space-y-6">
+            <div class="flex flex-col md:flex-row md:items-end md:justify-between gap-3 rounded-xl bg-white p-5 shadow">
+                <div><h2 class="text-2xl font-bold text-slate-900">年度收益账本</h2><p class="mt-1 text-sm text-slate-500">汇总卖出已实现盈亏、税后分红和税后利息；卖出本金及外部存取款不计入投资收益。</p></div>
+                <label class="text-sm font-bold text-slate-600">查看年度
+                    <select v-model.number="incomeYear" @change="loadIncomeData" class="ml-2 rounded-lg border px-3 py-2 font-normal">
+                        <option v-for="row in incomeAnnual.years" :key="row.year" :value="row.year">{{ row.year }}</option>
+                        <option v-if="!incomeAnnual.years.length" :value="incomeYear">{{ incomeYear }}</option>
+                    </select>
+                </label>
+            </div>
+            <div class="grid grid-cols-1 md:grid-cols-4 gap-4">
+                <div class="rounded-xl bg-white p-5 shadow"><div class="text-xs font-bold text-slate-500">卖出已实现收益</div><div class="mt-2 text-2xl font-bold" :class="Number(incomeYearSummary.sale_realized_pnl_cny || 0) >= 0 ? 'text-emerald-600' : 'text-red-600'">{{ signedCny(incomeYearSummary.sale_realized_pnl_cny) }}</div></div>
+                <div class="rounded-xl bg-white p-5 shadow"><div class="text-xs font-bold text-slate-500">税后分红</div><div class="mt-2 text-2xl font-bold text-emerald-600">{{ formatCny(incomeYearSummary.dividend_income_cny) }}</div></div>
+                <div class="rounded-xl bg-white p-5 shadow"><div class="text-xs font-bold text-slate-500">税后利息</div><div class="mt-2 text-2xl font-bold text-blue-600">{{ formatCny(incomeYearSummary.interest_income_cny) }}</div></div>
+                <div class="rounded-xl bg-slate-950 p-5 text-white shadow"><div class="text-xs font-bold text-slate-400">年度已实现总收益</div><div class="mt-2 text-2xl font-bold" :class="Number(incomeYearSummary.total_realized_income_cny || 0) >= 0 ? 'text-cyan-300' : 'text-red-300'">{{ signedCny(incomeYearSummary.total_realized_income_cny) }}</div></div>
+            </div>
+            <div class="rounded-xl bg-white p-5 shadow">
+                <h3 class="text-lg font-bold">历年收益</h3>
+                <div class="mt-4 overflow-x-auto"><table class="min-w-full text-sm"><thead class="bg-slate-100 text-slate-600"><tr><th class="px-3 py-2 text-left">年度</th><th class="px-3 py-2 text-right">卖出收益</th><th class="px-3 py-2 text-right">分红</th><th class="px-3 py-2 text-right">利息</th><th class="px-3 py-2 text-right">合计</th><th class="px-3 py-2 text-right">事件数</th></tr></thead><tbody><tr v-for="row in incomeAnnual.years" :key="row.year" class="border-b"><td class="px-3 py-2 font-bold">{{ row.year }}</td><td class="px-3 py-2 text-right">{{ signedCny(row.sale_realized_pnl_cny) }}</td><td class="px-3 py-2 text-right">{{ formatCny(row.dividend_income_cny) }}</td><td class="px-3 py-2 text-right">{{ formatCny(row.interest_income_cny) }}</td><td class="px-3 py-2 text-right font-bold">{{ signedCny(row.total_realized_income_cny) }}</td><td class="px-3 py-2 text-right">{{ Number(row.sale_count || 0) + Number(row.dividend_count || 0) + Number(row.interest_count || 0) }}</td></tr><tr v-if="!incomeAnnual.years.length"><td colspan="6" class="px-3 py-8 text-center text-slate-400">暂无收益记录</td></tr></tbody></table></div>
+            </div>
+            <div class="rounded-xl bg-white p-5 shadow">
+                <h3 class="text-lg font-bold">{{ incomeYear }} 年收益明细</h3>
+                <div class="mt-4 overflow-x-auto"><table class="min-w-full text-sm"><thead class="bg-slate-100 text-slate-600"><tr><th class="px-3 py-2 text-left">日期</th><th class="px-3 py-2 text-left">类型</th><th class="px-3 py-2 text-left">资产</th><th class="px-3 py-2 text-right">收益（CNY）</th><th class="px-3 py-2 text-right">操作</th></tr></thead><tbody><tr v-for="item in incomeEvents" :key="`${item.source}-${item.event_id}`" class="border-b"><td class="px-3 py-2">{{ item.date }}</td><td class="px-3 py-2"><span class="rounded-full px-2 py-1 text-xs" :class="item.income_type === 'dividend' ? 'bg-emerald-100 text-emerald-700' : 'bg-blue-100 text-blue-700'">{{ item.income_type_label }}</span></td><td class="px-3 py-2"><div class="font-bold">{{ item.asset_name || item.asset_code }}</div><div class="text-xs text-slate-400">{{ item.asset_code }}</div></td><td class="px-3 py-2 text-right font-bold" :class="Number(item.amount_cny || 0) >= 0 ? 'text-emerald-600' : 'text-red-600'">{{ signedCny(item.amount_cny) }}</td><td class="px-3 py-2 text-right"><button v-if="item.income_type === 'dividend'" @click="deleteIncomeDividend(item)" class="text-xs font-bold text-red-500 hover:text-red-700">删除</button></td></tr><tr v-if="!incomeEvents.length"><td colspan="5" class="px-3 py-8 text-center text-slate-400">该年度暂无收益事件</td></tr></tbody></table></div>
+                <p class="mt-3 text-xs text-slate-500">{{ incomeAnnual.definition }}</p>
+            </div>
         </div>
 
         <!-- Tab 1: 录入明细 -->
@@ -261,24 +495,96 @@
 
         <!-- Tab 2: 深度分析 -->
         <div v-show="currentTab === 'analysis'" class="space-y-6">
-            <div class="flex justify-end">
-                <button @click="toggleChartMode" class="bg-indigo-600 text-white px-4 py-2 rounded shadow hover:bg-indigo-700 font-bold text-sm">
-                    🔀 切换视图模式：{{ chartMode === 'value' ? '具体数字模式' : '折算比例模式 (%)' }}
-                </button>
+            <div v-if="analysisLoading || analysisMessage" class="flex flex-col gap-3 rounded-lg border p-4 md:flex-row md:items-center md:justify-between" :class="analysisIsError ? 'border-red-200 bg-red-50 text-red-700' : 'border-blue-200 bg-blue-50 text-blue-700'">
+                <div>
+                    <div class="font-bold">{{ analysisLoading ? '正在加载深度分析数据…' : analysisMessage }}</div>
+                    <div v-if="analysisIsError" class="mt-1 text-xs">已成功返回的数据会继续显示；失败的数据不会再被静默替换为空白。</div>
+                </div>
+                <button v-if="analysisIsError" @click="loadAnalysisData" :disabled="analysisLoading" class="self-start rounded border border-red-300 bg-white px-3 py-2 text-sm font-bold hover:bg-red-100 disabled:opacity-50">重新加载</button>
+            </div>
+            <div class="grid grid-cols-2 md:grid-cols-5 gap-3">
+                <div class="bg-white p-4 rounded-lg shadow-sm border border-gray-100">
+                    <div class="text-xs text-gray-500">总资产</div>
+                    <div class="text-lg font-bold text-blue-700">{{ formatCny(assetSummary.total_asset_cny) }}</div>
+                    <div class="text-xs text-gray-400">{{ assetSummary.asset_count || 0 }} 项 · {{ assetSummary.as_of || '-' }}</div>
+                </div>
+                <div class="bg-white p-4 rounded-lg shadow-sm border border-gray-100">
+                    <div class="text-xs text-gray-500">交易累计收益</div>
+                    <div class="text-lg font-bold" :class="Number(analysisSummary.total_pnl_cny || 0) >= 0 ? 'text-green-600' : 'text-red-600'">{{ signedCny(analysisSummary.total_pnl_cny) }}</div>
+                </div>
+                <div class="bg-white p-4 rounded-lg shadow-sm border border-gray-100">
+                    <div class="text-xs text-gray-500">卖出已实现</div>
+                    <div class="text-lg font-bold" :class="Number(analysisSummary.realized_pnl_cny || 0) >= 0 ? 'text-green-600' : 'text-red-600'">{{ signedCny(analysisSummary.realized_pnl_cny) }}</div>
+                </div>
+                <div class="bg-white p-4 rounded-lg shadow-sm border border-gray-100">
+                    <div class="text-xs text-gray-500">未实现（有成本流水）</div>
+                    <div class="text-lg font-bold" :class="Number(analysisSummary.unrealized_pnl_cny || 0) >= 0 ? 'text-green-600' : 'text-red-600'">{{ signedCny(analysisSummary.unrealized_pnl_cny) }}</div>
+                </div>
+                <div class="bg-white p-4 rounded-lg shadow-sm border border-gray-100">
+                    <div class="text-xs text-gray-500">收益覆盖市值</div>
+                    <div class="text-lg font-bold">{{ formatCny(analysisSummary.market_value_cny) }}</div>
+                    <div class="text-xs text-gray-500">{{ analysisSummary.asset_count || 0 }}/{{ assetSummary.asset_count || 0 }} 项有平均成本流水</div>
+                </div>
             </div>
             <div class="bg-white p-6 rounded-lg shadow">
-                <h2 class="text-xl font-semibold mb-2 border-b pb-2">结构分布 (最新一期)单位: 万元</h2>
-                <div id="sunburstChart" style="width:100%;height:500px;"></div>
+                <h2 class="text-xl font-semibold mb-1">三层资产分布</h2>
+                <p class="mb-2 border-b pb-2 text-xs text-gray-500">{{ assetSummary.definition }}</p>
+                <div v-if="!analysisLoading && !(assetSummary.layer_distribution || []).length" class="flex h-48 items-center justify-center text-sm text-gray-400">暂无三层资产分布数据</div>
+                <div v-else id="layerPieChart" style="width:100%;height:400px;"></div>
             </div>
             
             <div class="bg-white p-6 rounded-lg shadow">
-                <h2 class="text-xl font-semibold mb-2 border-b pb-2">总市值变化趋势 (单位: 万元)</h2>
-                <div id="totalLineChart" style="width:100%;height:400px;"></div>
+                <h2 class="text-xl font-semibold mb-2 border-b pb-2">资产收益贡献 Top / Bottom</h2>
+                <div v-if="!analysisLoading && analysisAssets.length === 0" class="flex h-48 items-center justify-center text-sm text-gray-400">暂无带成本流水的收益数据</div>
+                <div v-else id="totalLineChart" style="width:100%;height:400px;"></div>
             </div>
             
             <div class="bg-white p-6 rounded-lg shadow">
-                <h2 class="text-xl font-semibold mb-2 border-b pb-2">底层资产变化趋势 (单位: 万元)</h2>
-                <div id="assetsLineChart" style="width:100%;height:500px;"></div>
+                <h2 class="text-xl font-semibold mb-2 border-b pb-2">当前持仓收益与年化</h2>
+                <div v-if="!analysisLoading && analysisOpenAssets.length === 0" class="flex h-48 items-center justify-center text-sm text-gray-400">暂无可计算收益率的当前持仓</div>
+                <div v-else id="assetsLineChart" style="width:100%;height:400px;"></div>
+            </div>
+
+            <div class="bg-white p-6 rounded-lg shadow">
+                <h2 class="text-xl font-semibold mb-3 border-b pb-2">资产收益明细</h2>
+                <div class="overflow-x-auto">
+                    <table class="min-w-full text-sm text-left">
+                        <thead class="text-xs text-gray-700 uppercase bg-gray-100">
+                            <tr>
+                                <th class="px-3 py-2">资产</th>
+                                <th class="px-3 py-2">状态</th>
+                                <th class="px-3 py-2 text-right">持仓</th>
+                                <th class="px-3 py-2 text-right">持仓成本</th>
+                                <th class="px-3 py-2 text-right">当前市值</th>
+                                <th class="px-3 py-2 text-right">已实现</th>
+                                <th class="px-3 py-2 text-right">未实现</th>
+                                <th class="px-3 py-2 text-right">总收益</th>
+                                <th class="px-3 py-2 text-right">生命周期年化</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <tr v-for="item in analysisAssets" :key="item.asset_code" class="border-b hover:bg-gray-50">
+                                <td class="px-3 py-2">
+                                    <div class="font-bold">{{ item.asset_code }}</div>
+                                    <div class="text-xs text-gray-500">{{ item.asset_name }} / {{ item.currency }}</div>
+                                </td>
+                                <td class="px-3 py-2">
+                                    <span class="px-2 py-1 rounded text-xs" :class="item.status === 'OPEN' ? 'bg-green-100 text-green-700' : 'bg-gray-100 text-gray-600'">{{ item.status === 'OPEN' ? '持有中' : '已清仓' }}</span>
+                                </td>
+                                <td class="px-3 py-2 text-right">{{ Number(item.position_qty || 0).toLocaleString(undefined, {maximumFractionDigits: 4}) }}</td>
+                                <td class="px-3 py-2 text-right">{{ formatCny(item.position_cost_cny) }}</td>
+                                <td class="px-3 py-2 text-right">{{ formatCny(item.market_value_cny) }}</td>
+                                <td class="px-3 py-2 text-right" :class="Number(item.realized_pnl_cny || 0) >= 0 ? 'text-green-600 font-bold' : 'text-red-600 font-bold'">{{ signedCny(item.realized_pnl_cny) }}</td>
+                                <td class="px-3 py-2 text-right" :class="Number(item.unrealized_pnl_cny || 0) >= 0 ? 'text-green-600 font-bold' : 'text-red-600 font-bold'">{{ signedCny(item.unrealized_pnl_cny) }}</td>
+                                <td class="px-3 py-2 text-right" :class="Number(item.total_pnl_cny || 0) >= 0 ? 'text-green-600 font-bold' : 'text-red-600 font-bold'">{{ signedCny(item.total_pnl_cny) }}</td>
+                                <td class="px-3 py-2 text-right">{{ item.lifecycle_annualized_return_pct === null ? '-' : Number(item.lifecycle_annualized_return_pct || 0).toFixed(2) + '%' }}</td>
+                            </tr>
+                            <tr v-if="analysisAssets.length === 0">
+                                <td colspan="9" class="text-center py-4 text-gray-500">暂无交易收益数据。</td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
             </div>
         </div>
 
@@ -1159,10 +1465,30 @@
             data: {
                 currentTab: 'editor',
                 historyData: [],
+                assetPerformance: {summary: {}, assets: [], sell_events: []},
+                assetSummary: {as_of: '', asset_count: 0, total_asset_cny: 0, layer_distribution: [], definition: ''},
+                analysisLoading: false,
+                analysisMessage: '',
+                analysisIsError: false,
+                analysisRequestSeq: 0,
+                incomeAnnual: {years: [], by_asset: [], definition: ''},
+                incomeEvents: [],
+                incomeYear: new Date().getFullYear(),
                 assets: [],
                 showHiddenAssets: false,
                 message: '',
                 isError: false,
+                commandText: '',
+                pendingCommand: null,
+                commandResult: null,
+                commandDebug: null,
+                commandReasoning: '',
+                commandFinalStream: '',
+                commandStreamActive: false,
+                commandStreamStage: '',
+                commandLoading: false,
+                commandMessage: '',
+                commandIsError: false,
                 runtimeMode: 'live',
                 runtimeInfo: null,
                 runtimeLoading: false,
@@ -1247,6 +1573,15 @@
                 }
             },
             computed: {
+                strictPrimaryResult() {
+                    if (!this.commandResult || this.commandResult.intent !== 'copilot_action_result') return null;
+                    const values = Object.values(this.commandResult.results || {});
+                    return values.length ? values[0] : null;
+                },
+                strictAttributionResult() {
+                    const result = this.strictPrimaryResult;
+                    return result && result.components && result.investment_return_cny !== undefined ? result : null;
+                },
                 isCash() {
                     return this.form.asset_type === '现金/流动性产品 (Cash/Liquidity)';
                 },
@@ -1350,6 +1685,24 @@
                     if (!this.performanceRows || this.performanceRows.length === 0) return {holdings: []};
                     return this.performanceRows[this.performanceRows.length - 1];
                 },
+                analysisSummary() {
+                    return this.assetPerformance.summary || {};
+                },
+                incomeYearSummary() {
+                    return (this.incomeAnnual.years || []).find(row => Number(row.year) === Number(this.incomeYear)) || {
+                        sale_realized_pnl_cny: 0,
+                        dividend_income_cny: 0,
+                        interest_income_cny: 0,
+                        total_realized_income_cny: 0,
+                    };
+                },
+                analysisAssets() {
+                    return [...((this.assetPerformance && this.assetPerformance.assets) || [])]
+                        .sort((a, b) => Number(b.total_pnl_cny || 0) - Number(a.total_pnl_cny || 0));
+                },
+                analysisOpenAssets() {
+                    return this.analysisAssets.filter(item => item.status === 'OPEN' && Number(item.market_value_cny || 0) > 0);
+                },
                 selectedGroup() {
                     return this.portfolioGroups.find(group => group.id === this.rebalanceForm.group_id) || this.portfolioGroups[0] || null;
                 },
@@ -1435,6 +1788,155 @@
                 this.loadProviderFx();
             },
             methods: {
+                commandErrorMessage(result, fallback) {
+                    if (result && typeof result.detail === 'string') return result.detail;
+                    if (result && Array.isArray(result.detail)) {
+                        return result.detail.map(item => `${(item.loc || []).slice(1).join('.') || '请求'}：${item.msg || '字段无效'}`).join('；');
+                    }
+                    return fallback;
+                },
+                commandDraftTitle(command) {
+                    if (!command) return '';
+                    if (command.intent === 'cashflow.dividend.create') return `记录分红 ${command.draft.asset_name || command.draft.asset_code || ''}`;
+                    if (command.intent === 'cashflow.interest.create') return `记录利息 ${command.draft.asset_name || command.draft.asset_code || ''}`;
+                    if (command.intent === 'cashflow.external.create') return `${command.draft.type === 'withdrawal' ? '记录外部出金' : '记录外部入金'} ${command.draft.asset_code || ''}`;
+                    return `${command.draft.side === 'BUY' ? '买入' : '卖出'} ${command.draft.asset_name || command.draft.asset_code || ''}`;
+                },
+                async readCommandStream(res) {
+                    if (!res.ok || !res.body) throw new Error(`流式请求失败 (${res.status})`);
+                    const reader = res.body.getReader();
+                    const decoder = new TextDecoder('utf-8');
+                    let buffer = '';
+                    let routedResult = null;
+                    while (true) {
+                        const {value, done} = await reader.read();
+                        buffer += decoder.decode(value || new Uint8Array(), {stream: !done});
+                        const lines = buffer.split('\n');
+                        buffer = lines.pop() || '';
+                        for (const line of lines) {
+                            if (!line.trim()) continue;
+                            const event = JSON.parse(line);
+                            if (event.type === 'status') this.commandStreamStage = event.stage || event.message || '';
+                            if (event.type === 'reasoning') this.commandReasoning += event.delta || '';
+                            if (event.type === 'content') {
+                                this.commandFinalStream += event.delta || '';
+                                this.commandStreamStage = '生成最终JSON';
+                            }
+                            if (event.type === 'result') routedResult = event.payload;
+                            if (event.type === 'error') throw new Error(event.message || 'DeepSeek流式解析失败');
+                        }
+                        if (done) break;
+                    }
+                    if (buffer.trim()) {
+                        const event = JSON.parse(buffer);
+                        if (event.type === 'result') routedResult = event.payload;
+                        if (event.type === 'error') throw new Error(event.message || 'DeepSeek流式解析失败');
+                    }
+                    if (!routedResult || !routedResult.data) throw new Error('流结束但没有得到可路由结果');
+                    this.commandStreamStage = '完成';
+                    return routedResult;
+                },
+                async parseCommand() {
+                    this.commandLoading = true;
+                    this.commandStreamActive = true;
+                    this.commandReasoning = '';
+                    this.commandFinalStream = '';
+                    this.commandStreamStage = '连接模型';
+                    this.commandMessage = '';
+                    this.commandIsError = false;
+                    try {
+                        const res = await fetch('/api/commands/stream', {
+                            method: 'POST',
+                            headers: {'Content-Type': 'application/json'},
+                            body: JSON.stringify({text: this.commandText})
+                        });
+                        const result = await this.readCommandStream(res);
+                        if (!res.ok) throw new Error(this.commandErrorMessage(result, '无法理解这条指令'));
+                        this.commandDebug = result.data.recognition || null;
+                        if (result.data.actions && result.data.results) {
+                            const pending = Object.values(result.data.results).find(item => item && item.command && item.status === 'PENDING_CONFIRMATION');
+                            if (pending) {
+                                this.pendingCommand = pending.command;
+                                this.commandResult = null;
+                            } else {
+                                this.commandResult = {intent: 'copilot_action_result', ...result.data};
+                                this.pendingCommand = null;
+                            }
+                        } else if (result.data.intent === 'asset_query' || result.data.intent === 'asset_distribution_analysis' || result.data.intent === 'unknown') {
+                            this.commandResult = result.data;
+                            this.pendingCommand = null;
+                        } else {
+                            this.pendingCommand = result.data;
+                            this.commandResult = null;
+                        }
+                    } catch (e) {
+                        this.commandMessage = e.message;
+                        this.commandIsError = true;
+                    } finally {
+                        this.commandLoading = false;
+                        this.commandStreamActive = false;
+                    }
+                },
+                async updateCommand() {
+                    if (!this.pendingCommand) return;
+                    this.commandLoading = true;
+                    this.commandMessage = '';
+                    try {
+                        const res = await fetch(`/api/commands/${this.pendingCommand.command_id}`, {
+                            method: 'PUT',
+                            headers: {'Content-Type': 'application/json'},
+                            body: JSON.stringify({draft: this.pendingCommand.draft})
+                        });
+                        const result = await res.json();
+                        if (!res.ok) throw new Error(this.commandErrorMessage(result, '预览校验失败'));
+                        this.pendingCommand = result.data;
+                        this.commandMessage = '预览已按修改后的字段重新计算。';
+                        this.commandIsError = false;
+                    } catch (e) {
+                        this.commandMessage = e.message;
+                        this.commandIsError = true;
+                    } finally {
+                        this.commandLoading = false;
+                    }
+                },
+                async confirmCommand() {
+                    if (!this.pendingCommand) return;
+                    const command = this.pendingCommand;
+                    this.commandLoading = true;
+                    this.commandMessage = '';
+                    try {
+                        const res = await fetch(`/api/commands/${command.command_id}/confirm`, {
+                            method: 'POST',
+                            headers: {'Content-Type': 'application/json'},
+                            body: JSON.stringify({expected_version: command.version})
+                        });
+                        const result = await res.json();
+                        if (!res.ok) throw new Error(this.commandErrorMessage(result, '指令执行失败'));
+                        this.pendingCommand = null;
+                        this.commandText = '';
+                        this.commandMessage = command.intent === 'cashflow.dividend.create'
+                            ? `已记录 ${command.draft.asset_name || command.draft.asset_code} 分红，可在年度收益账本中查看。`
+                            : command.intent === 'cashflow.interest.create'
+                                ? `已记录 ${command.draft.asset_name || command.draft.asset_code || ''} 利息，可在年度收益账本中查看。`
+                                : command.intent === 'cashflow.external.create'
+                                    ? `已记录${command.draft.type === 'withdrawal' ? '外部出金' : '外部入金'}。`
+                                    : `已记录 ${command.draft.asset_code} ${command.draft.side === 'BUY' ? '买入' : '卖出'}交易，可在买卖记录中撤销。`;
+                        this.commandIsError = false;
+                        await this.loadData();
+                        if (command.intent === 'cashflow.dividend.create' || command.intent === 'cashflow.interest.create') await this.loadIncomeData();
+                        else if (typeof this.loadTrades === 'function') await this.loadTrades();
+                    } catch (e) {
+                        this.commandMessage = e.message;
+                        this.commandIsError = true;
+                    } finally {
+                        this.commandLoading = false;
+                    }
+                },
+                cancelCommand() {
+                    this.pendingCommand = null;
+                    this.commandMessage = '已取消草稿，没有写入任何数据。';
+                    this.commandIsError = false;
+                },
                 formatPct(value) {
                     return `${(Number(value || 0) * 100).toFixed(2)}%`;
                 },
@@ -1819,12 +2321,69 @@
                 },
                 async switchToAnalysis() {
                     this.currentTab = 'analysis';
+                    await this.loadAnalysisData();
+                },
+                async loadAnalysisData() {
+                    const requestSeq = ++this.analysisRequestSeq;
+                    this.analysisLoading = true;
+                    this.analysisMessage = '';
+                    this.analysisIsError = false;
                     try {
-                        const res = await fetch('/api/assets/history');
-                        this.historyData = await res.json();
+                        const definitions = [
+                            {key: 'history', label: '历史估值', url: '/api/assets/history'},
+                            {key: 'performance', label: '收益明细', url: '/api/assets/performance'},
+                            {key: 'summary', label: '资产汇总', url: '/api/assets/summary'},
+                        ];
+                        const settled = await Promise.allSettled(definitions.map(async item => {
+                            const controller = new AbortController();
+                            const timeout = setTimeout(() => controller.abort(), 20000);
+                            try {
+                                const res = await fetch(item.url, {signal: controller.signal});
+                                if (!res.ok) {
+                                    const detail = await res.json().catch(() => ({}));
+                                    throw new Error(detail.detail || `${item.label}接口返回 ${res.status}`);
+                                }
+                                const value = await res.json();
+                                if (requestSeq === this.analysisRequestSeq) {
+                                    if (item.key === 'history') this.historyData = Array.isArray(value) ? value : [];
+                                    if (item.key === 'performance') this.assetPerformance = value || {summary: {}, assets: [], sell_events: []};
+                                    if (item.key === 'summary') this.assetSummary = value || {as_of: '', asset_count: 0, total_asset_cny: 0, layer_distribution: [], definition: ''};
+                                    this.$nextTick(this.drawCharts);
+                                }
+                                return value;
+                            } catch (e) {
+                                if (e && e.name === 'AbortError') throw new Error(`${item.label}请求超过 20 秒`);
+                                throw e;
+                            } finally {
+                                clearTimeout(timeout);
+                            }
+                        }));
+                        if (requestSeq !== this.analysisRequestSeq) return;
+
+                        const failed = [];
+                        settled.forEach((result, index) => {
+                            const definition = definitions[index];
+                            if (result.status === 'rejected') {
+                                failed.push(`${definition.label}：${result.reason && result.reason.message ? result.reason.message : '加载失败'}`);
+                                return;
+                            }
+                        });
+
+                        if (failed.length) {
+                            this.analysisMessage = `部分数据加载失败：${failed.join('；')}`;
+                            this.analysisIsError = true;
+                        } else if (!(this.assetSummary.layer_distribution || []).length && !this.analysisAssets.length && !this.historyData.length) {
+                            this.analysisMessage = '当前数据源暂无可用于深度分析的数据。';
+                        }
                         this.$nextTick(this.drawCharts);
                     } catch (e) {
-                        console.error('Failed to load history data', e);
+                        if (requestSeq !== this.analysisRequestSeq) return;
+                        this.analysisMessage = `深度分析加载失败：${e.message || '未知错误'}`;
+                        this.analysisIsError = true;
+                        console.error('Failed to load analysis data', e);
+                    } finally {
+                        if (requestSeq === this.analysisRequestSeq) this.analysisLoading = false;
+                        this.$nextTick(this.drawCharts);
                     }
                 },
                 async switchToTrades() {
@@ -1846,6 +2405,34 @@
                             this.drawRotationChart();
                         });
                     }
+                },
+                async switchToIncome() {
+                    this.currentTab = 'income';
+                    await this.loadIncomeData();
+                },
+                async loadIncomeData() {
+                    try {
+                        const annualRes = await fetch('/api/income/annual');
+                        this.incomeAnnual = annualRes.ok ? await annualRes.json() : {years: [], by_asset: [], definition: ''};
+                        if ((this.incomeAnnual.years || []).length && !(this.incomeAnnual.years || []).some(row => Number(row.year) === Number(this.incomeYear))) {
+                            this.incomeYear = Number(this.incomeAnnual.years[0].year);
+                        }
+                        const eventsRes = await fetch(`/api/income/events?year=${encodeURIComponent(this.incomeYear)}`);
+                        this.incomeEvents = eventsRes.ok ? await eventsRes.json() : [];
+                    } catch (e) {
+                        console.error('Failed to load income ledger', e);
+                        this.incomeEvents = [];
+                    }
+                },
+                async deleteIncomeDividend(item) {
+                    if (!confirm(`确定删除 ${item.asset_name || item.asset_code} 的这笔分红记录吗？`)) return;
+                    const res = await fetch(`/api/dividends/${encodeURIComponent(item.event_id)}`, {method: 'DELETE'});
+                    const result = await res.json().catch(() => ({}));
+                    if (!res.ok) {
+                        alert(result.detail || '删除分红失败');
+                        return;
+                    }
+                    await this.loadIncomeData();
                 },
                 splitCodeText(value) {
                     return String(value || '')
@@ -2448,8 +3035,31 @@
                     }, {responsive: true});
                 },
                 drawCharts() {
-                    const chartIds = ['sunburstChart', 'totalLineChart', 'assetsLineChart'];
+                    const chartIds = ['totalLineChart', 'assetsLineChart'];
                     if (typeof Plotly === 'undefined') return;
+                    const layerRows = [...(((this.assetSummary || {}).layer_distribution) || [])];
+                    const layerPie = document.getElementById('layerPieChart');
+                    if (layerPie && layerRows.length) {
+                        Plotly.newPlot(layerPie, [{
+                            labels: layerRows.map(item => item.layer),
+                            values: layerRows.map(item => Number(item.value_cny || 0)),
+                            type: 'pie',
+                            hole: 0.42,
+                            textinfo: 'label+percent',
+                            texttemplate: '%{label}<br>%{percent}<br>¥%{value:,.0f}',
+                            hovertemplate: '%{label}<br>资产：¥%{value:,.2f}<br>占比：%{percent}<extra></extra>',
+                            marker: {colors: layerRows.map(item => item.color || '#64748b')},
+                            sort: false
+                        }], {
+                            title: `总资产 ${Number((this.assetSummary || {}).total_asset_cny || 0).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2})} CNY`,
+                            margin: {l: 20, r: 20, t: 60, b: 35},
+                            showlegend: true,
+                            legend: {orientation: 'h', x: 0.5, xanchor: 'center', y: -0.05},
+                            paper_bgcolor: '#ffffff'
+                        }, {responsive: true});
+                    } else if (layerPie) {
+                        Plotly.purge(layerPie);
+                    }
                     if (!this.historyData || this.historyData.length === 0) {
                         chartIds.forEach(id => {
                             const node = document.getElementById(id);
@@ -2457,17 +3067,16 @@
                         });
                         return;
                     }
-                    
-                    // Convert basic values and sort by date basic
+
+                    const toWan = value => Number((Number(value || 0) / 10000).toFixed(4));
                     let data = this.historyData.map(d => {
                         let name = d.asset_name ? d.asset_name : d.asset_code;
-                        let value = Number(d.value_cny || 0) / 10000.0;
                         return {
                             ...d,
                             display_name: name,
                             date: String(d.date || ''),
                             layer: String(d.layer || '未分层'),
-                            value_cny_wan: Number.isFinite(value) ? Number(value.toFixed(2)) : 0
+                            value_cny_wan: toWan(d.value_cny)
                         };
                     }).filter(d => d.date && Number.isFinite(d.value_cny_wan));
                     if (data.length === 0) {
@@ -2477,112 +3086,70 @@
                         });
                         return;
                     }
-                    
-                    // 1. Sunburst Chart for latest date
+
                     const dates = [...new Set(data.map(d => d.date))].sort();
-                    const latestDate = dates[dates.length - 1];
                     const latestByAsset = {};
                     data.sort((a, b) => a.date.localeCompare(b.date)).forEach(d => {
-                        const assetKey = d.uid || d.asset_code || d.display_name;
+                        const assetKey = d.asset_code || d.uid || d.display_name;
                         latestByAsset[assetKey] = d;
                     });
-                    const latestData = Object.values(latestByAsset);
-                    
-                    let ids = ['root'];
-                    let labels = ['总资产'];
-                    let parents = [''];
-                    let values = [latestData.reduce((sum, d) => sum + d.value_cny_wan, 0)];
-                    
-                    // Unique layers
-                    const layers = [...new Set(latestData.map(d => d.layer))];
-                    layers.forEach(layer => {
-                        ids.push('layer:' + layer);
-                        labels.push(layer);
-                        parents.push('root');
-                        let layerSum = latestData.filter(d => d.layer === layer).reduce((sum, d) => sum + d.value_cny_wan, 0);
-                        values.push(layerSum);
-                    });
-                    
-                    // Base assets
-                    latestData.forEach(d => {
-                        ids.push('asset:' + d.layer + ':' + (d.uid || d.asset_code || d.display_name));
-                        labels.push(d.display_name);
-                        parents.push('layer:' + d.layer);
-                        values.push(d.value_cny_wan);
-                    });
-                    
-                    const sunburstTrace = [{
-                        type: "sunburst",
-                        ids: ids,
-                        labels: labels,
-                        parents: parents,
-                        values: values,
-                        branchvalues: "total",
-                        textinfo: this.chartMode === 'percent' ? "label+percent parent+percent root" : "label+percent parent+value"
-                    }];
-                    Plotly.newPlot('sunburstChart', sunburstTrace, { margin: {l:0, r:0, b:0, t:0} });
-                    
-                    // 2. Total Line Chart
-                    let dateGroups = {};
-                    data.forEach(d => {
-                        if (!dateGroups[d.date]) dateGroups[d.date] = 0;
-                        dateGroups[d.date] += d.value_cny_wan;
-                    });
-                    const dKeys = Object.keys(dateGroups).sort();
-                    const dVals = dKeys.map(k => dateGroups[k]);
-                    
-                    let yTotal = dVals;
-                    let yTotalText = dVals.map(v => v.toFixed(2));
-                    let totalTitle = '总市值变化趋势 (万元)';
-                    
-                    if (this.chartMode === 'percent' && dVals.length > 0) {
-                        let base = dVals[0] || 1;
-                        yTotal = dVals.map(v => ((v / base) - 1) * 100);
-                        yTotalText = yTotal.map(v => (v > 0 ? '+' : '') + v.toFixed(2) + '%');
-                        totalTitle = '总市值变化趋势 (比例模式 - 累计收益率 %)';
-                    }
+                    const latestData = Object.values(latestByAsset).filter(item => Number(item.value_cny_wan || 0) > 0);
 
-                    const totalTrace = {
-                        x: dKeys,
-                        y: yTotal,
-                        mode: 'lines+markers+text',
-                        text: yTotalText,
-                        textposition: 'top center',
-                        type: 'scatter',
-                        name: '总资产(万元)'
-                    };
-                    Plotly.newPlot('totalLineChart', [totalTrace], { title: totalTitle });
-                    
-                    // 3. Asset Line Chart
-                    let assetTraces = [];
-                    // Group by layer -> display_name
-                    const assetNames = [...new Set(data.map(d => d.layer + " - " + d.display_name))];
-                    assetNames.forEach(an => {
-                        let aData = data.filter(d => (d.layer + " - " + d.display_name) === an && !d.before_latest_reset).sort((a,b)=>a.date.localeCompare(b.date));
-                        if (aData.length === 0) return;
-                        
-                        let yAsset = aData.map(d => d.value_cny_wan);
-                        let textAsset = yAsset.map(v => v.toFixed(2));
-                        
-                        if (this.chartMode === 'percent' && yAsset.length > 0) {
-                            let base = yAsset[0] || 1;
-                            yAsset = yAsset.map(v => ((v / base) - 1) * 100);
-                            textAsset = yAsset.map(v => (v > 0 ? '+' : '') + v.toFixed(2) + '%');
-                        }
+                    const perfAssets = [...(((this.assetPerformance || {}).assets) || [])];
+                    const ranked = perfAssets
+                        .sort((a, b) => Number(a.total_pnl_cny || 0) - Number(b.total_pnl_cny || 0));
+                    const contributionRows = [...ranked.slice(0, 5), ...ranked.slice(-5)]
+                        .filter((item, index, arr) => arr.findIndex(other => other.asset_code === item.asset_code) === index)
+                        .sort((a, b) => Number(a.total_pnl_cny || 0) - Number(b.total_pnl_cny || 0));
+                    Plotly.newPlot('totalLineChart', [{
+                        x: contributionRows.map(item => toWan(item.total_pnl_cny)),
+                        y: contributionRows.map(item => `${item.asset_code} ${item.asset_name || ''}`),
+                        type: 'bar',
+                        orientation: 'h',
+                        marker: {
+                            color: contributionRows.map(item => Number(item.total_pnl_cny || 0) >= 0 ? '#16a34a' : '#dc2626')
+                        },
+                        name: '累计收益'
+                    }], {
+                        title: '累计收益贡献(万元 CNY)',
+                        margin: {l: 150, r: 20, t: 50, b: 45},
+                        xaxis: {zeroline: true, gridcolor: '#e5e7eb'},
+                        yaxis: {automargin: true},
+                        plot_bgcolor: '#ffffff',
+                        paper_bgcolor: '#ffffff'
+                    }, {responsive: true});
 
-                        assetTraces.push({
-                            x: aData.map(d => d.date),
-                            y: yAsset,
-                            mode: 'lines+markers+text',
-                            text: textAsset,
-                            textposition: 'top center',
+                    const openRows = perfAssets
+                        .filter(item => item.status === 'OPEN' && Number(item.market_value_cny || 0) > 0)
+                        .sort((a, b) => Number(b.market_value_cny || 0) - Number(a.market_value_cny || 0))
+                        .slice(0, 10);
+                    Plotly.newPlot('assetsLineChart', [
+                        {
+                            x: openRows.map(item => item.asset_code),
+                            y: openRows.map(item => Number(item.current_return_pct || 0)),
+                            type: 'bar',
+                            name: '当前收益率',
+                            marker: {color: '#2563eb'},
+                            yaxis: 'y'
+                        },
+                        {
+                            x: openRows.map(item => item.asset_code),
+                            y: openRows.map(item => item.current_annualized_return_pct === null ? null : Number(item.current_annualized_return_pct || 0)),
                             type: 'scatter',
-                            name: an
-                        });
-                    });
-                    
-                    let assetTitle = this.chartMode === 'percent' ? '各项底层资产趋势 (累计收益率 %)' : '各项底层资产趋势 (万元)';
-                    Plotly.newPlot('assetsLineChart', assetTraces, { title: assetTitle });
+                            mode: 'lines+markers',
+                            name: '当前年化',
+                            line: {color: '#f59e0b', width: 3},
+                            yaxis: 'y'
+                        }
+                    ], {
+                        title: '当前持仓收益率 / 年化(Top 10 按市值)',
+                        margin: {l: 60, r: 20, t: 50, b: 60},
+                        yaxis: {title: '%', zeroline: true, gridcolor: '#e5e7eb'},
+                        xaxis: {tickangle: -30},
+                        plot_bgcolor: '#ffffff',
+                        paper_bgcolor: '#ffffff',
+                        legend: {orientation: 'h', y: -0.2}
+                    }, {responsive: true});
                 }
             }
         });

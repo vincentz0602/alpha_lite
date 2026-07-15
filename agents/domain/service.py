@@ -3,7 +3,7 @@ from typing import Any, Callable, Dict, List, Optional
 import uuid
 
 from agents.domain.catalog import AGENT_LINE_ITEMS, normalize_agent_ids
-from agents.domain.reports import agent_reports, safe_ratio_value, to_float
+from agents.domain.shared import safe_ratio_value, to_float
 from agents.domain.agents import AGENT_REGISTRY
 from agents.domain.orchestrator import run_agents as orchestrator_run_agents
 from storage.manager import StorageManager
@@ -72,9 +72,7 @@ def agent_message(role: str, content: str, agent_id: str = "") -> Dict[str, Any]
 
 def agent_report_message(report: Dict[str, Any]) -> Dict[str, Any]:
     reasoning = " ".join(str(item).strip() for item in report.get("reasoning") or [] if str(item).strip())
-    content = str(report.get("summary") or "").strip()
-    if reasoning:
-        content = f"{content} {reasoning}".strip()
+    content = reasoning or str(report.get("summary") or "").strip()
     return agent_message("assistant", content, str(report.get("agent_id") or ""))
 
 
@@ -141,6 +139,7 @@ def run_agent(
         snapshot,
         agent_ids,
         str(user_question or ""),
+        conversation=list(existing_run.get("messages") or []),
         fetch_company_facts=fetch_company_facts,
         fetch_financial_metrics=fetch_financial_metrics,
         fetch_line_items=fetch_line_items,
@@ -183,31 +182,28 @@ def _run_agent_reports(
     agent_ids: List[str],
     user_question: str,
     *,
+    conversation: Optional[List[Dict[str, Any]]] = None,
     fetch_company_facts: Optional[Callable] = None,
     fetch_financial_metrics: Optional[Callable] = None,
     fetch_line_items: Optional[Callable] = None,
     fetch_market_cap: Optional[Callable] = None,
     fetch_price_bars: Optional[Callable] = None,
 ) -> List[Dict[str, Any]]:
-    """Run agents: use the new per-agent runner for ported agents,
-    fall back to the old monolithic agent_reports for the rest."""
+    """Run registered skill-driven agents."""
     from datetime import date as date_cls
 
-    # split
-    new_ids = [aid for aid in agent_ids if aid in AGENT_REGISTRY]
-    old_ids = [aid for aid in agent_ids if aid not in AGENT_REGISTRY]
-
     reports: List[Dict[str, Any]] = []
-
-    # ── new orchestrator path ──
-    if new_ids:
+    registered_ids = [aid for aid in agent_ids if aid in AGENT_REGISTRY]
+    if registered_ids:
         end_date_parsed = date_cls.fromisoformat(snapshot["end_date"])
         new_reports = orchestrator_run_agents(
             symbol=snapshot["ticker"],
             end_date=end_date_parsed,
             period=snapshot.get("period", "annual"),
-            selected_agents=new_ids,
+            selected_agents=registered_ids,
             snapshot=snapshot,
+            user_question=user_question,
+            conversation=conversation,
             fetch_financial_metrics=fetch_financial_metrics,
             fetch_line_items=fetch_line_items,
             fetch_market_cap=fetch_market_cap,
@@ -216,12 +212,7 @@ def _run_agent_reports(
         )
         reports.extend(new_reports)
 
-    # ── old monolithic path (fallback) ──
-    if old_ids:
-        old_reports = agent_reports(snapshot, old_ids, user_question)
-        reports.extend(old_reports)
-
-    # reorder to match original agent_ids order
+    # Reorder to match the request.
     ordered = []
     for aid in agent_ids:
         for rep in reports:

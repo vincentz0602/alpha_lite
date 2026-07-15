@@ -23,7 +23,7 @@ class StubFMPClient:
 
     def get(self, path, **params):
         if path == "profile":
-            return [{"symbol": params["symbol"], "currency": "USD", "marketCap": 990.0, "companyName": "NVIDIA", "cik": "0001045810", "industry": "Semiconductors", "sector": "Technology", "exchangeFullName": "NASDAQ", "exchange": "NASDAQ", "isActivelyTrading": True, "ipoDate": "1999-01-22", "city": "Santa Clara", "state": "CA", "country": "US", "fullTimeEmployees": 30000, "website": "https://nvidia.com", "isEtf": False, "isFund": False, "isAdr": False}]
+            return [{"symbol": params["symbol"], "currency": "USD", "marketCap": 990.0, "companyName": "NVIDIA", "description": "Designs accelerated computing platforms.", "ceo": "Jensen Huang", "cik": "0001045810", "industry": "Semiconductors", "sector": "Technology", "exchangeFullName": "NASDAQ", "exchange": "NASDAQ", "isActivelyTrading": True, "ipoDate": "1999-01-22", "city": "Santa Clara", "state": "CA", "country": "US", "fullTimeEmployees": 30000, "website": "https://nvidia.com", "isEtf": False, "isFund": False, "isAdr": False}]
         if path == "balance-sheet-statement":
             return [{"date": "2025-12-31", "reportedCurrency": "USD", "cashAndCashEquivalents": 200.0, "totalDebt": 50.0, "totalStockholdersEquity": 500.0, "totalEquity": 500.0, "totalAssets": 900.0, "totalLiabilities": 400.0, "totalCurrentAssets": 300.0, "totalCurrentLiabilities": 120.0, "goodwillAndIntangibleAssets": 40.0}]
         return []
@@ -235,6 +235,7 @@ class FMPAdapterAiMetricsTests(unittest.TestCase):
         self.assertTrue(result.ok)
         self.assertEqual(result.data["ticker"], "NVDA")
         self.assertEqual(result.data["name"], "NVIDIA")
+        self.assertEqual(result.data["description"], "Designs accelerated computing platforms.")
         self.assertEqual(result.data["category"], "equity")
         self.assertEqual(result.data["weighted_average_shares"], 20.0)
 

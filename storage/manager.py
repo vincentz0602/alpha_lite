@@ -28,6 +28,8 @@ class StorageManager:
         self.provider_line_items_us_path = self.base_dir / "provider_line_items_us.jsonl"
         self.provider_company_facts_us_path = self.base_dir / "provider_company_facts_us.json"
         self.agent_runs_path = self.base_dir / "agent_runs.jsonl"
+        self.agent_actions_path = self.base_dir / "agent_actions.jsonl"
+        self.agent_results_path = self.base_dir / "agent_results.jsonl"
         self.portfolio_groups_path = self.base_dir / "portfolio_groups.json"
         self.asset_visibility_path = self.base_dir / "asset_visibility.csv"
         self.rebalance_events_path = self.base_dir / "rebalance_events.csv"
@@ -58,6 +60,8 @@ class StorageManager:
             self.provider_line_items_us_path,
             self.provider_company_facts_us_path,
             self.agent_runs_path,
+            self.agent_actions_path,
+            self.agent_results_path,
             self.portfolio_groups_path,
             self.asset_visibility_path,
             self.rebalance_events_path,
@@ -259,6 +263,38 @@ class StorageManager:
         if not normalized.get("created_at"):
             normalized["created_at"] = normalized["updated_at"]
         self._upsert_jsonl_safe(self.agent_runs_path, [normalized], unique_cols=["run_id"])
+
+    def load_agent_actions(self, request_id: Optional[str] = None, limit: Optional[int] = None) -> List[Dict[str, Any]]:
+        rows = self._read_jsonl_safe(self.agent_actions_path)
+        if request_id:
+            rows = [row for row in rows if str(row.get("request_id") or "") == str(request_id)]
+        rows.sort(key=lambda row: str(row.get("created_at") or ""))
+        if limit is not None:
+            return rows[-max(int(limit), 0):]
+        return rows
+
+    def save_agent_action(self, row: Dict[str, Any]):
+        if not row or not row.get("action_id"):
+            return
+        normalized = dict(row)
+        normalized["action_id"] = str(row.get("action_id"))
+        normalized["request_id"] = str(row.get("request_id") or "")
+        normalized["created_at"] = row.get("created_at") or datetime.now().astimezone().isoformat(timespec="seconds")
+        self._upsert_jsonl_safe(self.agent_actions_path, [normalized], unique_cols=["action_id"])
+
+    def load_agent_result(self, result_ref: str) -> Dict[str, Any]:
+        for row in self._read_jsonl_safe(self.agent_results_path):
+            if str(row.get("result_ref") or "") == str(result_ref or ""):
+                return row
+        return {}
+
+    def save_agent_result(self, row: Dict[str, Any]):
+        if not row or not row.get("result_ref"):
+            return
+        normalized = dict(row)
+        normalized["result_ref"] = str(row.get("result_ref"))
+        normalized["created_at"] = row.get("created_at") or datetime.now().astimezone().isoformat(timespec="seconds")
+        self._upsert_jsonl_safe(self.agent_results_path, [normalized], unique_cols=["result_ref"])
 
     def _read_jsonl_safe(self, path: Path) -> List[Dict[str, Any]]:
         if not path.exists():

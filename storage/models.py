@@ -23,4 +23,6 @@ class AssetConfig(BaseModel):
 # fee_policy.json: default hidden-fee estimation policy by market/currency.
 # historical_prices.csv: date, asset_code, market, currency, close, source, error
 # historical_fx.csv: date, currency, target_currency, close, source, error
-# cashflows.csv: date, type(salary, dividend...), amount_cny, notes
+# cashflows.csv: uid, date, type, asset_code, asset_name, currency, amount_basis,
+# per_share_amount, quantity, gross_local, tax_local, net_local, fx_rate,
+# gross_cny, tax_cny, net_cny, source_type, source_id, notes

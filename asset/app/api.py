@@ -1,6 +1,6 @@
 from fastapi import FastAPI, HTTPException
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from pydantic import BaseModel
 from typing import Any, Dict, List, Optional
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -14,10 +14,26 @@ import json
 import shutil
 import threading
 import os
+import re
 
 from config import ONEDRIVE_DIR, REPORT_PATH, RUNTIME_SETTINGS_PATH, load_runtime_settings, save_runtime_settings
 from domain.analyzer import AssetAnalyzer
+from domain.intent_parser import (
+    INTENT_ASSET_ADJUSTMENT,
+    INTENT_ASSET_QUERY,
+    INTENT_DISTRIBUTION_ANALYSIS,
+    recognize_intent,
+    recognize_intent_from_model_result,
+    build_command_generator_prompt,
+    build_action_generator_prompt,
+    recognize_actions,
+)
+from domain.flow_registry import public_flow_registry
+from domain.slot_resolvers import resolve_typed_slots
+from domain.action_engine import ActionEngine
+from domain.tool_registry import public_tool_registry
 from storage.historical_prices import HistoricalPriceStore
+from storage.market_data import MarketDataRepository
 from storage.manager import StorageManager
 from agents.app.api import configure_agent_api, router as agent_router
 from providers.bootstrap import register_standard_providers
@@ -43,8 +59,12 @@ _live_storage_mgr: Optional[StorageManager] = None
 _debug_storage_mgr: Optional[StorageManager] = None
 _active_data_mode = "live"
 _historical_price_store: Optional[HistoricalPriceStore] = None
+_market_data_repo: Optional[MarketDataRepository] = None
 _historical_build_thread: Optional[threading.Thread] = None
 _historical_build_lock = threading.Lock()
+_pending_commands: Dict[str, Dict[str, Any]] = {}
+_command_lock = threading.Lock()
+COMMAND_TTL_MINUTES = 30
 
 
 def _runtime_mode_state_path(live_base_dir: Path) -> Path:
@@ -139,6 +159,60 @@ class RebalanceExecuteRequest(BaseModel):
     note: Optional[str] = ""
 
 
+class NaturalLanguageCommandRequest(BaseModel):
+    text: str
+
+
+class ActionExecuteRequest(BaseModel):
+    actions: List[Dict[str, Any]]
+    user_text: str = ""
+    flow: str = ""
+    flow_risk: Optional[str] = None
+    current_date: Optional[str] = None
+
+
+class CommandTradeDraft(BaseModel):
+    trade_date: str
+    asset_code: str
+    asset_name: Optional[str] = ""
+    market: str
+    currency: str
+    side: str
+    quantity: Optional[float] = None
+    price: Optional[float] = None
+    fee: float = 0.0
+    tax: float = 0.0
+    notes: Optional[str] = ""
+
+
+class CommandUpdateRequest(BaseModel):
+    draft: Dict[str, Any]
+
+
+class DividendEntry(BaseModel):
+    uid: Optional[str] = None
+    payment_date: str
+    asset_code: str
+    asset_name: Optional[str] = ""
+    asset_type: Optional[str] = ""
+    market: Optional[str] = ""
+    currency: str
+    amount_basis: str
+    per_share_amount: Optional[float] = None
+    quantity: Optional[float] = None
+    gross_amount: float
+    tax: float = 0.0
+    net_amount: float
+    fx_rate: float = 1.0
+    notes: Optional[str] = ""
+    source_type: Optional[str] = "manual"
+    source_id: Optional[str] = ""
+
+
+class CommandConfirmRequest(BaseModel):
+    expected_version: int = 1
+
+
 class CapitalRotationEntry(BaseModel):
     rotation_id: Optional[str] = None
     date: str
@@ -210,10 +284,27 @@ def _sync_provider_registry(cache_path: Path) -> None:
 
 
 def _sync_provider_historical_store() -> None:
-    global _historical_price_store
+    global _historical_price_store, _market_data_repo
     if storage_mgr is not None:
-        _historical_price_store = HistoricalPriceStore(storage_mgr.historical_prices_path)
+        _market_data_repo = MarketDataRepository(storage_mgr.historical_prices_path, storage_mgr.historical_fx_path)
+        _historical_price_store = _market_data_repo.prices
         registry.use_historical_price_store(_historical_price_store)
+
+
+def _ensure_market_data_repository() -> MarketDataRepository:
+    global _historical_price_store, _market_data_repo
+    _ensure_runtime_storage_state()
+    expected_prices = Path(storage_mgr.historical_prices_path)
+    expected_fx = Path(storage_mgr.historical_fx_path)
+    if (
+        _market_data_repo is None
+        or Path(_market_data_repo.prices.path) != expected_prices
+        or Path(_market_data_repo.fx.path) != expected_fx
+    ):
+        _market_data_repo = MarketDataRepository(expected_prices, expected_fx)
+        _historical_price_store = _market_data_repo.prices
+        registry.use_historical_price_store(_historical_price_store)
+    return _market_data_repo
 
 
 def configure_runtime_storage(live_base_dir: str | Path, debug_base_dir: Optional[str | Path] = None) -> None:
@@ -384,11 +475,1098 @@ def update_portfolio_groups(groups: List[PortfolioGroup]):
 def clear_cache():
     _provider_cache.clear()
     deleted = []
-    for path in [storage_mgr.cached_prices_path, storage_mgr.historical_fx_path, storage_mgr.provider_cache_path]:
+    for path in [storage_mgr.cached_prices_path, storage_mgr.provider_cache_path]:
         if path.exists():
             path.unlink()
             deleted.append(path.name)
-    return {"status": "success", "deleted": deleted, "memory_cache_cleared": True, "historical_prices_preserved": True}
+    return {
+        "status": "success",
+        "deleted": deleted,
+        "memory_cache_cleared": True,
+        "historical_prices_preserved": True,
+        "historical_fx_preserved": True,
+    }
+
+
+def _infer_security_defaults(code: str) -> tuple[str, str]:
+    normalized = str(code or "").strip().upper()
+    if re.fullmatch(r"\d{6}", normalized):
+        return "A股", "CNY"
+    if re.fullmatch(r"\d{4,5}(?:\.HK)?", normalized):
+        return "港股", "HKD"
+    return "美股", "USD"
+
+
+def _command_asset_catalog() -> Dict[str, Dict[str, str]]:
+    catalog: Dict[str, Dict[str, str]] = {}
+    for path, columns in [
+        (storage_mgr.valuations_path, ["asset_code", "asset_name", "market", "currency"]),
+        (storage_mgr.trades_path, ["asset_code", "asset_name", "market", "currency"]),
+    ]:
+        df = storage_mgr._read_csv_safe(path, columns)
+        for row in df.fillna("").to_dict(orient="records"):
+            code = str(row.get("asset_code") or "").strip().upper()
+            if not code:
+                continue
+            item = {
+                "asset_code": code,
+                "asset_name": str(row.get("asset_name") or "").strip(),
+                "market": str(row.get("market") or "").strip(),
+                "currency": str(row.get("currency") or "").strip().upper(),
+            }
+            catalog[code] = item
+            if item["asset_name"]:
+                catalog[item["asset_name"].lower()] = item
+    return catalog
+
+
+def _resolve_command_asset(token: str) -> Dict[str, str]:
+    query = str(token or "").strip().strip("，,。.!！?？").upper()
+    catalog = _command_asset_catalog()
+    exact = catalog.get(query) or catalog.get(query.lower())
+    if exact:
+        return exact
+    for key, item in catalog.items():
+        if not key or key == item.get("asset_code"):
+            continue
+        if key in query.lower() or query.lower() in key:
+            return item
+    market, currency = _infer_security_defaults(query)
+    return {"asset_code": query, "asset_name": "", "market": market, "currency": currency}
+
+
+def _parse_trade_command(text: str) -> Dict[str, Any]:
+    original = str(text or "").strip()
+    if not original:
+        raise HTTPException(status_code=400, detail="请输入一条资产操作指令")
+    side_match = re.search(r"(买入|买进|购入|卖出|减持|清仓|BUY|SELL)", original, re.IGNORECASE)
+    if not side_match:
+        raise HTTPException(status_code=422, detail="当前版本先支持买入和卖出指令")
+    side_word = side_match.group(1).upper()
+    side = "SELL" if side_word in {"卖出", "减持", "清仓", "SELL"} else "BUY"
+
+    quantity_match = re.search(r"(?:买入|买进|购入|卖出|减持)\s*(\d+(?:\.\d+)?)\s*(?:股|份)?", original, re.IGNORECASE)
+    if not quantity_match:
+        quantity_match = re.search(r"(\d+(?:\.\d+)?)\s*(?:股|份)", original, re.IGNORECASE)
+    price_match = re.search(r"(?:以|按|@)?\s*(\d+(?:\.\d+)?)\s*(?:美元|美金|港元|港币|人民币|元)\s*(?:的?价格)?\s*(?:买入|买进|购入|卖出|减持)", original, re.IGNORECASE)
+    if not price_match:
+        price_match = re.search(r"(?:成交价|价格|价|@)\s*[:：]?\s*(\d+(?:\.\d+)?)", original, re.IGNORECASE)
+    if not price_match:
+        price_candidates = list(re.finditer(r"(\d+(?:\.\d+)?)\s*(?:美元|美金|港元|港币|人民币|元)", original, re.IGNORECASE))
+        price_match = price_candidates[-1] if price_candidates else None
+
+    quantity_end = quantity_match.end() if quantity_match else side_match.end()
+    quantity_start = quantity_match.start() if quantity_match else len(original)
+    after_quantity = original[quantity_end:]
+    code_match = re.match(r"\s*([A-Za-z]{1,10}|\d{4,6}(?:\.HK)?)", after_quantity, re.IGNORECASE)
+    if not code_match:
+        before_quantity = original[side_match.end():quantity_start]
+        code_match = re.search(r"([A-Za-z]{1,10}|\d{4,6}(?:\.HK)?|[\u4e00-\u9fff]{2,12})\s*$", before_quantity, re.IGNORECASE)
+    if not code_match:
+        tail_match = re.search(r"([A-Za-z]{1,10}|\d{4,6}(?:\.HK)?)\b", original[side_match.end():], re.IGNORECASE)
+        code_match = tail_match
+    if not code_match:
+        raise HTTPException(status_code=422, detail="还需要明确证券代码或已存在的资产名称")
+
+    asset = _resolve_command_asset(code_match.group(1))
+    currency = asset["currency"]
+    if re.search(r"美元|美金", original):
+        currency = "USD"
+    elif re.search(r"港元|港币", original):
+        currency = "HKD"
+    elif re.search(r"人民币|元", original):
+        currency = "CNY"
+    fee_match = re.search(r"(?:佣金|手续费|费用)\s*[:：]?\s*(\d+(?:\.\d+)?)", original)
+    tax_match = re.search(r"(?:印花税|税费|税)\s*[:：]?\s*(\d+(?:\.\d+)?)", original)
+    reason_match = re.search(r"(?:理由|原因|备注)\s*[:：]?\s*(.+)$", original)
+    trade_date = date.today()
+    if "昨天" in original:
+        trade_date -= timedelta(days=1)
+    date_match = re.search(r"(20\d{2})[-/.年](\d{1,2})[-/.月](\d{1,2})日?", original)
+    if date_match:
+        trade_date = date(int(date_match.group(1)), int(date_match.group(2)), int(date_match.group(3)))
+    return {
+        "trade_date": trade_date.isoformat(),
+        **asset,
+        "currency": currency,
+        "side": side,
+        "quantity": float(quantity_match.group(1)) if quantity_match else None,
+        "price": float(price_match.group(1)) if price_match else None,
+        "fee": float(fee_match.group(1)) if fee_match else 0.0,
+        "tax": float(tax_match.group(1)) if tax_match else 0.0,
+        "notes": reason_match.group(1).strip() if reason_match else "",
+    }
+
+
+def _trade_position_quantity(asset_code: str) -> float:
+    df = storage_mgr._read_csv_safe(storage_mgr.trades_path, _trade_columns())
+    if df.empty:
+        return 0.0
+    code = str(asset_code or "").strip().upper()
+    rows = df[df["asset_code"].astype(str).str.upper() == code]
+    if rows.empty:
+        return 0.0
+    buy_qty = pd.to_numeric(rows.loc[rows["side"].astype(str).str.upper() == "BUY", "quantity"], errors="coerce").fillna(0).sum()
+    sell_qty = pd.to_numeric(rows.loc[rows["side"].astype(str).str.upper() == "SELL", "quantity"], errors="coerce").fillna(0).sum()
+    return round(float(buy_qty - sell_qty), 6)
+
+
+def _command_preview(draft: Dict[str, Any]) -> Dict[str, Any]:
+    quantity = _to_float(draft.get("quantity"))
+    price = _to_float(draft.get("price"))
+    fee = _to_float(draft.get("fee"))
+    tax = _to_float(draft.get("tax"))
+    side = str(draft.get("side") or "").upper()
+    warnings = []
+    missing_fields = []
+    if side not in {"BUY", "SELL"}:
+        missing_fields.append("交易方向")
+    if draft.get("quantity") is None or quantity <= 0:
+        missing_fields.append("数量")
+    if draft.get("price") is None or price < 0:
+        missing_fields.append("成交价")
+    if not str(draft.get("asset_code") or "").strip():
+        missing_fields.append("证券代码")
+    before_qty = _trade_position_quantity(str(draft.get("asset_code") or ""))
+    after_qty = before_qty + quantity if side == "BUY" else before_qty - quantity
+    if side == "SELL" and quantity > 0 and after_qty < -1e-8:
+        warnings.append(f"卖出数量超过当前持仓 {before_qty:g} 股")
+    gross = round(quantity * price, 6)
+    cash_change = -(gross + fee + tax) if side == "BUY" else gross - fee - tax
+    return {
+        "position_before": before_qty,
+        "position_after": round(after_qty, 6),
+        "gross_local": gross,
+        "cash_change_local": round(cash_change, 6),
+        "currency": str(draft.get("currency") or "CNY").upper(),
+        "warnings": warnings,
+        "missing_fields": missing_fields,
+        "can_execute": not warnings and not missing_fields,
+    }
+
+
+def _public_command(command: Dict[str, Any]) -> Dict[str, Any]:
+    return {key: value for key, value in command.items() if not key.startswith("_")}
+
+
+def _trade_draft_from_intent(text: str, recognition: Dict[str, Any]) -> Dict[str, Any]:
+    entities = recognition.get("entities") if isinstance(recognition.get("entities"), dict) else {}
+    try:
+        draft = _parse_trade_command(text)
+    except HTTPException:
+        draft = {
+            "trade_date": date.today().isoformat(),
+            "asset_code": "",
+            "asset_name": "",
+            "market": "美股",
+            "currency": "USD",
+            "side": "BUY",
+            "quantity": None,
+            "price": None,
+            "fee": 0.0,
+            "tax": 0.0,
+            "notes": "",
+        }
+    asset_token = entities.get("asset_code") or entities.get("asset_name") or draft.get("asset_code")
+    if asset_token:
+        asset = _resolve_command_asset(str(asset_token))
+        draft.update(asset)
+    operation = str(recognition.get("operation") or "").lower()
+    if operation in {"buy", "sell"}:
+        draft["side"] = "BUY" if operation == "buy" else "SELL"
+    for source, target in [
+        ("quantity", "quantity"), ("price", "price"), ("fee", "fee"), ("tax", "tax"),
+        ("trade_date", "trade_date"),
+    ]:
+        if entities.get(source) is not None:
+            draft[target] = entities[source]
+    if entities.get("currency"):
+        draft["currency"] = str(entities["currency"]).upper()
+    return draft
+
+
+DIVIDEND_COLUMNS = [
+    "uid", "date", "type", "asset_code", "asset_name", "asset_type", "market", "currency",
+    "amount_basis", "per_share_amount", "quantity", "gross_local", "tax_local", "net_local",
+    "fx_rate", "gross_cny", "tax_cny", "net_cny", "amount_cny", "status", "source_type", "source_id", "notes",
+]
+
+
+def _scaled_amount(value: Any, unit: str = "") -> Optional[float]:
+    try:
+        amount = float(value)
+    except (TypeError, ValueError):
+        return None
+    if str(unit or "").strip() == "万":
+        amount *= 10000
+    return amount
+
+
+def _currency_from_text(text: str, fallback: str = "") -> str:
+    if re.search(r"美元|美金|USD", text, re.IGNORECASE):
+        return "USD"
+    if re.search(r"港元|港币|HKD", text, re.IGNORECASE):
+        return "HKD"
+    if re.search(r"人民币|元|块|CNY", text, re.IGNORECASE):
+        return "CNY"
+    return str(fallback or "CNY").upper()
+
+
+def _command_payment_date(text: str, value: Any = None) -> str:
+    explicit = str(value or "").strip()
+    if re.fullmatch(r"20\d{2}-\d{2}-\d{2}", explicit):
+        return explicit
+    matched = re.search(r"(20\d{2})[-/.年](\d{1,2})[-/.月](\d{1,2})日?", text)
+    if matched:
+        return date(int(matched.group(1)), int(matched.group(2)), int(matched.group(3))).isoformat()
+    if "昨天" in text:
+        return (date.today() - timedelta(days=1)).isoformat()
+    return date.today().isoformat()
+
+
+def _dividend_draft_from_intent(text: str, recognition: Dict[str, Any]) -> Dict[str, Any]:
+    slots = dict(recognition.get("slots") or {})
+    resolution = dict(recognition.get("asset_resolution") or {})
+    selected = dict(resolution.get("selected") or {})
+    entities = dict(recognition.get("entities") or {})
+    currency = _currency_from_text(
+        text,
+        slots.get("currency") or selected.get("currency") or entities.get("currency") or "CNY",
+    )
+
+    per_share = _to_float(slots.get("per_share_amount")) if slots.get("per_share_amount") is not None else None
+    gross = _to_float(slots.get("gross_amount")) if slots.get("gross_amount") is not None else None
+    per_share_match = re.search(
+        r"每(?:股|份|单位)(?:现金)?(?:分红|派息|股息)?\s*([0-9]+(?:\.[0-9]+)?)\s*(万)?\s*(?:美元|美金|港元|港币|人民币|元|块|USD|HKD|CNY)?",
+        text,
+        re.IGNORECASE,
+    )
+    if per_share_match:
+        per_share = _scaled_amount(per_share_match.group(1), per_share_match.group(2))
+    total_match = re.search(
+        r"(?:分红|股息|派息|红利)(?:到账|收到|了|为|共计|合计|总计|是|:|：|\s)*([0-9]+(?:\.[0-9]+)?)\s*(万)?\s*(?:美元|美金|港元|港币|人民币|元|块|USD|HKD|CNY)",
+        text,
+        re.IGNORECASE,
+    )
+    if total_match and not per_share_match:
+        gross = _scaled_amount(total_match.group(1), total_match.group(2))
+
+    amount_basis = "per_share" if per_share is not None else "total"
+    quantity = _to_float(selected.get("quantity") if selected else slots.get("quantity"))
+    if amount_basis == "per_share" and per_share is not None and quantity > 0:
+        gross = per_share * quantity
+    tax = _to_float(slots.get("tax"))
+    tax_match = re.search(r"(?:税费|预扣税|扣税|税)\s*[:：]?\s*([0-9]+(?:\.[0-9]+)?)\s*(万)?", text)
+    if tax_match:
+        tax = _scaled_amount(tax_match.group(1), tax_match.group(2)) or 0.0
+    net_amount = _to_float(slots.get("net_amount")) if slots.get("net_amount") is not None else None
+    if net_amount is None and gross is not None:
+        net_amount = gross - tax
+    fx_rate = _to_float(slots.get("fx_rate") or selected.get("fx_rate"))
+    if fx_rate <= 0:
+        fx_rate = _latest_asset_fx(currency, 1.0) if currency != "CNY" else 1.0
+    return {
+        "payment_date": _command_payment_date(text, slots.get("payment_date")),
+        "asset_code": str(selected.get("asset_code") or slots.get("asset_code") or entities.get("asset_code") or "").upper(),
+        "asset_name": str(selected.get("asset_name") or slots.get("asset_name") or entities.get("asset_name") or ""),
+        "asset_type": str(selected.get("asset_type") or slots.get("asset_type") or ""),
+        "market": str(selected.get("market") or slots.get("market") or ""),
+        "currency": currency,
+        "amount_basis": amount_basis,
+        "per_share_amount": per_share,
+        "quantity": quantity if quantity > 0 else None,
+        "gross_amount": gross,
+        "tax": tax,
+        "net_amount": net_amount,
+        "fx_rate": fx_rate,
+        "notes": str(slots.get("notes") or ""),
+    }
+
+
+def _dividend_preview(draft: Dict[str, Any]) -> Dict[str, Any]:
+    amount_basis = str(draft.get("amount_basis") or "total")
+    per_share = _to_float(draft.get("per_share_amount"))
+    quantity = _to_float(draft.get("quantity"))
+    gross = _to_float(draft.get("gross_amount"))
+    tax = _to_float(draft.get("tax"))
+    fx_rate = _to_float(draft.get("fx_rate")) or 1.0
+    if amount_basis == "per_share" and per_share > 0 and quantity > 0:
+        gross = per_share * quantity
+        draft["gross_amount"] = round(gross, 8)
+    net = gross - tax
+    draft["net_amount"] = round(net, 8)
+    missing_fields = []
+    warnings = []
+    if not str(draft.get("asset_code") or "").strip():
+        missing_fields.append("资产")
+    if not str(draft.get("payment_date") or "").strip():
+        missing_fields.append("到账日期")
+    if amount_basis == "per_share":
+        if per_share <= 0:
+            missing_fields.append("每股/每份分红")
+        if quantity <= 0:
+            missing_fields.append("分红对应持有数量")
+    elif gross <= 0:
+        missing_fields.append("分红总额")
+    if tax < 0 or net < 0:
+        warnings.append("税费不能为负数且不能超过分红总额")
+    if fx_rate <= 0:
+        missing_fields.append("到账日汇率")
+    return {
+        "amount_basis": amount_basis,
+        "per_share_amount": round(per_share, 8) if per_share else None,
+        "quantity": round(quantity, 8) if quantity else None,
+        "gross_local": round(gross, 8),
+        "tax_local": round(tax, 8),
+        "net_local": round(net, 8),
+        "currency": str(draft.get("currency") or "CNY").upper(),
+        "fx_rate": round(fx_rate, 8),
+        "gross_cny": round(gross * fx_rate, 2),
+        "tax_cny": round(tax * fx_rate, 2),
+        "net_cny": round(net * fx_rate, 2),
+        "warnings": warnings,
+        "missing_fields": missing_fields,
+        "can_execute": not warnings and not missing_fields,
+    }
+
+
+def _command_preview_for(command: Dict[str, Any]) -> Dict[str, Any]:
+    if command.get("intent") == "cashflow.dividend.create":
+        return _dividend_preview(command["draft"])
+    if command.get("intent") in {"cashflow.interest.create", "cashflow.external.create"}:
+        return _generic_cashflow_preview(command["draft"])
+    return _command_preview(command["draft"])
+
+
+def _generic_cashflow_preview(draft: Dict[str, Any]) -> Dict[str, Any]:
+    kind = str(draft.get("type") or "").lower()
+    amount = _to_float(draft.get("amount"))
+    tax = _to_float(draft.get("tax"))
+    fx_rate = _to_float(draft.get("fx_rate")) or (1.0 if str(draft.get("currency") or "CNY").upper() == "CNY" else 0.0)
+    missing_fields = []
+    if kind not in {"interest", "deposit", "withdrawal"}:
+        missing_fields.append("现金流类型")
+    if not str(draft.get("date") or ""):
+        missing_fields.append("到账日期")
+    if amount <= 0:
+        missing_fields.append("金额")
+    if fx_rate <= 0:
+        missing_fields.append("到账日汇率")
+    warnings = []
+    if tax < 0 or tax > amount:
+        warnings.append("税费不能为负数且不能超过金额")
+    net = amount - tax
+    return {
+        "type": kind, "gross_local": round(amount, 8), "tax_local": round(tax, 8),
+        "net_local": round(net, 8), "currency": str(draft.get("currency") or "CNY").upper(),
+        "fx_rate": round(fx_rate, 8), "gross_cny": round(amount * fx_rate, 2),
+        "tax_cny": round(tax * fx_rate, 2), "net_cny": round(net * fx_rate, 2),
+        "missing_fields": missing_fields, "warnings": warnings, "can_execute": not missing_fields and not warnings,
+    }
+
+
+def _persist_generic_cashflow(draft: Dict[str, Any], source_id: str = "") -> Dict[str, Any]:
+    preview = _generic_cashflow_preview(draft)
+    if not preview["can_execute"]:
+        raise HTTPException(status_code=400, detail="；".join(preview["missing_fields"] + preview["warnings"]))
+    uid = str(draft.get("uid") or uuid.uuid4())
+    row = {
+        "uid": uid, "date": str(draft["date"]), "type": str(draft["type"]).lower(),
+        "asset_code": str(draft.get("asset_code") or draft.get("account_code") or "").upper(),
+        "asset_name": str(draft.get("asset_name") or ""), "asset_type": "", "market": "",
+        "currency": preview["currency"], "amount_basis": "total", "per_share_amount": None, "quantity": None,
+        "gross_local": preview["gross_local"], "tax_local": preview["tax_local"], "net_local": preview["net_local"],
+        "fx_rate": preview["fx_rate"], "gross_cny": preview["gross_cny"], "tax_cny": preview["tax_cny"],
+        "net_cny": preview["net_cny"], "amount_cny": preview["net_cny"], "status": "received",
+        "source_type": "natural_language", "source_id": source_id, "notes": str(draft.get("notes") or ""),
+    }
+    storage_mgr._append_csv_safe(storage_mgr.cashflows_path, pd.DataFrame([row]), unique_cols=["uid"])
+    return {"status": "success", "data": row}
+
+
+def _create_copilot_pending_draft(kind: str, incoming: Dict[str, Any], source_ref: str = "") -> Dict[str, Any]:
+    draft = dict(incoming or {})
+    intent = ""
+    if kind == "trade":
+        asset = _resolve_command_asset(str(draft.get("asset_code") or ""))
+        normalized = {
+            "trade_date": str(draft.get("trade_date") or draft.get("date") or date.today().isoformat()),
+            **asset,
+            "side": str(draft.get("side") or "").upper(),
+            "quantity": draft.get("quantity"), "price": draft.get("price"),
+            "fee": _to_float(draft.get("fee")), "tax": _to_float(draft.get("tax")),
+            "notes": str(draft.get("notes") or ""),
+        }
+        if draft.get("currency"):
+            normalized["currency"] = str(draft["currency"]).upper()
+        draft, intent = normalized, "trade.create"
+    elif kind == "dividend":
+        asset = _resolve_command_asset(str(draft.get("asset_code") or ""))
+        currency = str(draft.get("currency") or asset.get("currency") or "CNY").upper()
+        quantity = draft.get("quantity")
+        if quantity is None and draft.get("per_share_amount") is not None:
+            quantity = _trade_position_quantity(asset["asset_code"])
+            if quantity <= 0:
+                current_asset = next((item for item in get_assets() if str(item.get("asset_code") or "").upper() == asset["asset_code"]), {})
+                quantity = current_asset.get("quantity")
+        gross = draft.get("gross_amount")
+        if gross is None and draft.get("per_share_amount") is not None and quantity is not None:
+            gross = _to_float(draft.get("per_share_amount")) * _to_float(quantity)
+        fx_rate = _to_float(draft.get("fx_rate")) or _latest_asset_fx(currency, 1.0 if currency == "CNY" else 0.0)
+        tax = _to_float(draft.get("tax"))
+        draft = {
+            "payment_date": str(draft.get("date") or date.today().isoformat()), **asset,
+            "asset_type": str(draft.get("asset_type") or ""), "amount_basis": str(draft.get("amount_basis") or ("per_share" if draft.get("per_share_amount") is not None else "total")),
+            "per_share_amount": draft.get("per_share_amount"), "quantity": quantity,
+            "gross_amount": _to_float(gross), "tax": tax, "net_amount": max(_to_float(gross) - tax, 0.0),
+            "currency": currency, "fx_rate": fx_rate, "notes": str(draft.get("notes") or ""),
+        }
+        intent = "cashflow.dividend.create"
+    else:
+        draft["type"] = "interest" if kind == "interest" else str(draft.get("cashflow_type") or draft.get("type") or "").lower()
+        draft["date"] = str(draft.get("date") or date.today().isoformat())
+        draft["currency"] = str(draft.get("currency") or "CNY").upper()
+        if not draft.get("fx_rate"):
+            draft["fx_rate"] = _latest_asset_fx(draft["currency"], 1.0 if draft["currency"] == "CNY" else 0.0)
+        intent = "cashflow.interest.create" if kind == "interest" else "cashflow.external.create"
+    now = datetime.now()
+    command_id = str(uuid.uuid4())
+    command = {
+        "command_id": command_id, "intent": intent, "recognized_intent": intent,
+        "recognition": {"source": "strict_action", "scenario_result_ref": source_ref},
+        "original_text": "", "status": "PENDING_CONFIRMATION", "version": 1, "draft": draft,
+        "created_at": now.isoformat(timespec="seconds"),
+        "expires_at": (now + timedelta(minutes=COMMAND_TTL_MINUTES)).isoformat(timespec="seconds"),
+        "data_mode": _active_data_mode,
+    }
+    command["preview"] = _command_preview_for(command)
+    with _command_lock:
+        _pending_commands[command_id] = command
+    return {"status": "PENDING_CONFIRMATION", "persisted_business_data": False, "command": _public_command(command), "command_id": command_id}
+
+
+def _copilot_action_context() -> Dict[str, Any]:
+    return {
+        "draft_creator": _create_copilot_pending_draft,
+        "command_confirmer": lambda command_id, expected_version: confirm_natural_language_command(
+            command_id, CommandConfirmRequest(expected_version=expected_version)
+        ),
+    }
+
+
+def _matches_asset_query(asset: Dict[str, Any], query: Dict[str, Any]) -> bool:
+    risk_level = str(query.get("risk_level") or "").lower()
+    layer = str(asset.get("layer") or "")
+    if risk_level == "low" and not ("第一" in layer or "第二" in layer):
+        return False
+    if risk_level == "high" and "第三" not in layer:
+        return False
+    if query.get("layer") and str(query["layer"]) not in layer:
+        return False
+    if query.get("market") and str(query["market"]).lower() not in str(asset.get("market") or "").lower():
+        return False
+    if query.get("currency") and str(query["currency"]).upper() != str(asset.get("currency") or "").upper():
+        return False
+    code = query.get("asset_code")
+    if code and str(code).upper() != str(asset.get("asset_code") or "").upper():
+        return False
+    return True
+
+
+def _answer_asset_intent(recognition: Dict[str, Any]) -> Dict[str, Any]:
+    query = recognition.get("query") if isinstance(recognition.get("query"), dict) else {}
+    assets = get_assets()
+    if recognition.get("flow") == "query_asset_price":
+        resolution = recognition.get("asset_resolution") or {}
+        selected_asset = resolution.get("selected") or {}
+        code = str(selected_asset.get("asset_code") or query.get("asset_code") or "").upper()
+        portfolio_asset = next((item for item in assets if str(item.get("asset_code") or "").upper() == code), {})
+        market = str(selected_asset.get("market") or portfolio_asset.get("market") or "")
+        currency = str(selected_asset.get("currency") or portfolio_asset.get("currency") or "CNY").upper()
+        fallback_price = _to_float(portfolio_asset.get("price"))
+        price = _latest_asset_price(code, market, currency, fallback_price)
+        asset_name = str(selected_asset.get("asset_name") or portfolio_asset.get("asset_name") or code)
+        in_portfolio = bool(selected_asset.get("in_portfolio"))
+        return {
+            "answer": f"{asset_name}（{code}）当前可用价格为 {price:,.4f} {currency}。" + ("该证券在当前组合中。" if in_portfolio else "该证券不在当前组合中。"),
+            "summary": {
+                "asset_count": 1,
+                "selected_value_cny": 0.0,
+                "total_value_cny": sum(_to_float(asset.get("value_cny")) for asset in assets),
+                "allocation_pct": 0.0,
+                "total_pnl_cny": 0.0,
+                "return_pct": None,
+                "asset_code": code,
+                "price": price,
+                "currency": currency,
+                "market": market,
+                "in_portfolio": in_portfolio,
+            },
+            "definition": "证券先经过持仓优先的资产解析，再查询对应市场价格；不会回退为全组合。",
+            "assets": [{"asset_code": code, "asset_name": asset_name, "market": market, "currency": currency, "price": price, "in_portfolio": in_portfolio}],
+        }
+    selected = [asset for asset in assets if _matches_asset_query(asset, query)]
+    total_value = sum(_to_float(asset.get("value_cny")) for asset in assets)
+    selected_value = sum(_to_float(asset.get("value_cny")) for asset in selected)
+    performance = get_asset_performance()
+    performance_map = {
+        str(item.get("asset_code") or "").upper(): item
+        for item in (performance.get("assets") or [])
+    }
+    selected_pnl = sum(
+        _to_float(performance_map.get(str(asset.get("asset_code") or "").upper(), {}).get("total_pnl_cny"))
+        for asset in selected
+    )
+    selected_cost = selected_value - selected_pnl
+    return_pct = (selected_pnl / selected_cost * 100) if selected_cost > 0 else None
+    allocation_pct = (selected_value / total_value * 100) if total_value > 0 else 0.0
+    risk_label = "低风险资产（第一层和第二层）" if query.get("risk_level") == "low" else "筛选资产"
+    metrics = set(query.get("metrics") or [])
+    parts = [f"{risk_label}当前市值为 {selected_value:,.2f} 元，占组合 {allocation_pct:.2f}%"]
+    if "return" in metrics or recognition.get("intent") == INTENT_ASSET_QUERY:
+        return_text = f"，累计盈亏 {selected_pnl:,.2f} 元"
+        if return_pct is not None:
+            return_text += f"，按当前成本估算收益率 {return_pct:.2f}%"
+        parts.append(return_text)
+    return {
+        "answer": "".join(parts) + "。",
+        "summary": {
+            "asset_count": len(selected),
+            "selected_value_cny": round(selected_value, 2),
+            "total_value_cny": round(total_value, 2),
+            "allocation_pct": round(allocation_pct, 4),
+            "total_pnl_cny": round(selected_pnl, 2),
+            "return_pct": round(return_pct, 4) if return_pct is not None else None,
+        },
+        "definition": "低风险资产按 Alpha Lite 第一层与第二层统计。" if query.get("risk_level") == "low" else "按识别出的筛选条件统计。",
+        "assets": [
+            {
+                "asset_code": asset.get("asset_code"),
+                "asset_name": asset.get("asset_name"),
+                "layer": asset.get("layer"),
+                "value_cny": round(_to_float(asset.get("value_cny")), 2),
+            }
+            for asset in selected
+        ],
+    }
+
+
+@app.post("/api/commands/legacy-parse", include_in_schema=False)
+def parse_natural_language_command(payload: NaturalLanguageCommandRequest):
+    recognition = recognize_intent(payload.text)
+    return _route_command_recognition(payload.text, recognition)
+
+
+def _action_engine() -> ActionEngine:
+    return ActionEngine(storage_mgr, data_mode=_active_data_mode, model="deepseek-v4-pro")
+
+
+@app.post("/api/copilot/actions/parse")
+def parse_and_execute_copilot_actions(payload: NaturalLanguageCommandRequest):
+    """Strict NL surface: DeepSeek selects tools; deterministic code executes them."""
+    recognition = recognize_actions(payload.text)
+    result = _action_engine().execute(
+        recognition.get("actions") or [],
+        user_text=payload.text.strip(),
+        flow=str(recognition.get("flow") or ""),
+        flow_risk=str(recognition.get("flow_risk") or "") or None,
+        extra_context=_copilot_action_context(),
+    )
+    result["recognition"] = recognition
+    return {"status": "success", "data": result}
+
+
+@app.post("/api/commands/parse")
+def parse_strict_natural_language_command(payload: NaturalLanguageCommandRequest):
+    return parse_and_execute_copilot_actions(payload)
+
+
+@app.post("/api/copilot/actions/execute")
+def execute_copilot_actions(payload: ActionExecuteRequest):
+    """Debug/test surface for already generated candidate actions."""
+    try:
+        current = date.fromisoformat(payload.current_date) if payload.current_date else date.today()
+    except ValueError:
+        raise HTTPException(status_code=400, detail="current_date must use YYYY-MM-DD")
+    result = _action_engine().execute(
+        payload.actions,
+        user_text=payload.user_text,
+        flow=payload.flow,
+        flow_risk=payload.flow_risk,
+        current_date=current,
+        extra_context=_copilot_action_context(),
+    )
+    return {"status": "success", "data": result}
+
+
+@app.get("/api/copilot/actions/{request_id}")
+def get_copilot_actions(request_id: str):
+    return {"request_id": request_id, "actions": storage_mgr.load_agent_actions(request_id=request_id)}
+
+
+@app.get("/api/copilot/results/{result_ref}")
+def get_copilot_result(result_ref: str):
+    result = storage_mgr.load_agent_result(result_ref)
+    if not result:
+        raise HTTPException(status_code=404, detail="工具结果不存在")
+    return result
+
+
+def _route_command_recognition(text: str, recognition: Dict[str, Any]):
+    recognition = resolve_typed_slots(
+        recognition,
+        get_assets(),
+        original_text=text,
+        current_date=date.today(),
+    )
+    capability_status = (recognition.get("capability") or {}).get("status")
+    if capability_status == "ambiguous":
+        return {
+            "status": "success",
+            "data": {
+                "intent": "unknown",
+                "status": "NEEDS_CLARIFICATION",
+                "original_text": text.strip(),
+                "recognition": recognition,
+                "clarification": recognition.get("clarification"),
+                "debug": {"routed": False, "executed": False, "persisted": False},
+            },
+        }
+    if capability_status == "incomplete" and recognition.get("flow") == "query_asset_price":
+        return {
+            "status": "success",
+            "data": {
+                "intent": "unknown",
+                "status": "NEEDS_CLARIFICATION",
+                "original_text": text.strip(),
+                "recognition": recognition,
+                "clarification": {
+                    "question": "我理解你要查询证券价格，但还不能唯一确定资产标的。请补充证券代码或市场。",
+                    "options": [],
+                },
+                "debug": {"routed": False, "executed": False, "persisted": False},
+            },
+        }
+    if recognition.get("flow") == "record_dividend":
+        draft = _dividend_draft_from_intent(text, recognition)
+        preview = _dividend_preview(draft)
+        now = datetime.now()
+        command_id = str(uuid.uuid4())
+        command = {
+            "command_id": command_id,
+            "intent": "cashflow.dividend.create",
+            "recognized_intent": "record_dividend",
+            "recognition": recognition,
+            "original_text": text.strip(),
+            "status": "PENDING_CONFIRMATION",
+            "version": 1,
+            "draft": draft,
+            "preview": preview,
+            "created_at": now.isoformat(timespec="seconds"),
+            "expires_at": (now + timedelta(minutes=COMMAND_TTL_MINUTES)).isoformat(timespec="seconds"),
+            "data_mode": _active_data_mode,
+        }
+        with _command_lock:
+            _pending_commands[command_id] = command
+        return {"status": "success", "data": _public_command(command)}
+    intent = recognition.get("intent")
+    if intent in {INTENT_ASSET_QUERY, INTENT_DISTRIBUTION_ANALYSIS}:
+        return {
+            "status": "success",
+            "data": {
+                "intent": intent,
+                "status": "COMPLETED",
+                "original_text": text.strip(),
+                "recognition": recognition,
+                "analysis": _answer_asset_intent(recognition),
+            },
+        }
+    if intent != INTENT_ASSET_ADJUSTMENT:
+        return {
+            "status": "success",
+            "data": {
+                "intent": "unknown",
+                "status": "NEEDS_REVIEW",
+                "original_text": text.strip(),
+                "recognition": recognition,
+                "debug": {
+                    "routed": False,
+                    "executed": False,
+                    "persisted": False,
+                    "message": "DeepSeek 已给出当前理解，但该意图尚未接入执行器。",
+                },
+            },
+        }
+    draft = _trade_draft_from_intent(text, recognition)
+    preview = _command_preview(draft)
+    now = datetime.now()
+    command_id = str(uuid.uuid4())
+    command = {
+        "command_id": command_id,
+        "intent": "trade.create",
+        "recognized_intent": intent,
+        "recognition": recognition,
+        "original_text": text.strip(),
+        "status": "PENDING_CONFIRMATION",
+        "version": 1,
+        "draft": draft,
+        "preview": preview,
+        "created_at": now.isoformat(timespec="seconds"),
+        "expires_at": (now + timedelta(minutes=COMMAND_TTL_MINUTES)).isoformat(timespec="seconds"),
+        "data_mode": _active_data_mode,
+    }
+    with _command_lock:
+        _pending_commands[command_id] = command
+    return {"status": "success", "data": _public_command(command)}
+
+
+@app.post("/api/commands/stream")
+def stream_natural_language_command(payload: NaturalLanguageCommandRequest):
+    def generate():
+        from alpha_lite.llm import get_llm
+
+        prompt = build_action_generator_prompt()
+        reasoning_parts: List[str] = []
+        content_parts: List[str] = []
+        finish_reason = None
+        usage = None
+        try:
+            yield json.dumps({"type": "status", "stage": "thinking", "message": "DeepSeek 正在理解请求"}, ensure_ascii=False) + "\n"
+            for event in get_llm().stream_chat_with_reasoning(
+                system_prompt=prompt,
+                user_message=(
+                    f"current_date: {date.today().isoformat()}\n"
+                    f"recent_start: {(date.today() - timedelta(days=30)).isoformat()}\n"
+                    f"recent_end: {date.today().isoformat()}\n"
+                    f"user_text: {payload.text.strip()}"
+                ),
+                model="deepseek-v4-pro",
+                max_tokens=4096,
+                reasoning_effort="high",
+                json_output=True,
+            ):
+                if event["type"] == "reasoning":
+                    reasoning_parts.append(event["delta"])
+                elif event["type"] == "content":
+                    content_parts.append(event["delta"])
+                elif event["type"] == "finish":
+                    finish_reason = event.get("finish_reason")
+                elif event["type"] == "usage":
+                    usage = event.get("usage")
+                yield json.dumps(event, ensure_ascii=False) + "\n"
+            if finish_reason == "length":
+                raise ValueError("DeepSeek输出达到max_tokens上限，最终JSON可能被截断，请缩短Prompt或提高输出预算")
+            raw_content = "".join(content_parts).strip()
+            if not raw_content:
+                raise ValueError(f"DeepSeek没有返回最终JSON（finish_reason={finish_reason or 'unknown'}）")
+            try:
+                model_result = json.loads(raw_content)
+            except json.JSONDecodeError as error:
+                tail = raw_content[-240:].replace("\n", " ")
+                raise ValueError(
+                    f"DeepSeek最终JSON解析失败：{error.msg} at {error.pos}; "
+                    f"finish_reason={finish_reason or 'unknown'}; tail={tail}"
+                ) from error
+            recognition = {
+                "flow": str(model_result.get("flow") or ""),
+                "flow_risk": str(model_result.get("flow_risk") or ""),
+                "actions": [item for item in (model_result.get("actions") or []) if isinstance(item, dict)],
+                "decision_trace": model_result.get("decision_trace") if isinstance(model_result.get("decision_trace"), dict) else {},
+                "parser": "deepseek_stream_action_generator",
+                "debug": {
+                    "resolved_prompt": prompt,
+                    "model_output": model_result,
+                    "reasoning_content": "".join(reasoning_parts),
+                    "finish_reason": finish_reason,
+                    "usage": usage,
+                    "stream_lengths": {
+                        "reasoning_chars": sum(len(item) for item in reasoning_parts),
+                        "content_chars": len(raw_content),
+                    },
+                },
+            }
+            execution = _action_engine().execute(
+                recognition["actions"],
+                user_text=payload.text.strip(),
+                flow=recognition["flow"],
+                flow_risk=recognition["flow_risk"] or None,
+                extra_context=_copilot_action_context(),
+            )
+            execution["recognition"] = recognition
+            routed = {"status": "success", "data": execution}
+            yield json.dumps({"type": "result", "payload": routed}, ensure_ascii=False, default=str) + "\n"
+            yield json.dumps({"type": "done"}, ensure_ascii=False) + "\n"
+        except Exception as error:
+            yield json.dumps({"type": "error", "message": str(error)}, ensure_ascii=False) + "\n"
+
+    return StreamingResponse(generate(), media_type="application/x-ndjson")
+
+
+@app.get("/api/commands/parser-info")
+def get_command_parser_info():
+    return {
+        "model": "deepseek-v4-pro",
+        "provider": "DeepSeek OpenAI-compatible API",
+        "temperature": 0.0,
+        "max_tokens": 4096,
+        "response_format": "json_object",
+        "reasoning_mode": "thinking/high",
+        "chain_of_thought_enabled": True,
+        "chain_of_thought_exposed": True,
+        "prompt": build_command_generator_prompt(),
+        "action_prompt": build_action_generator_prompt(),
+        "flow_registry": public_flow_registry(),
+        "tool_registry": public_tool_registry(),
+        "note": "模型只返回结构化分类、字段和简短 reason；计算、校验与执行由本地代码完成。",
+    }
+
+
+@app.put("/api/commands/{command_id}")
+def update_natural_language_command(command_id: str, payload: CommandUpdateRequest):
+    with _command_lock:
+        command = _pending_commands.get(command_id)
+        if not command:
+            raise HTTPException(status_code=404, detail="指令不存在或服务已重启，请重新解析")
+        if command["status"] != "PENDING_CONFIRMATION":
+            raise HTTPException(status_code=409, detail="只有待确认指令可以修改")
+        draft = dict(payload.draft)
+        command["draft"] = draft
+        command["preview"] = _command_preview_for(command)
+        command["version"] += 1
+        command["updated_at"] = datetime.now().isoformat(timespec="seconds")
+        return {"status": "success", "data": _public_command(command)}
+
+
+@app.post("/api/commands/{command_id}/confirm")
+def confirm_natural_language_command(command_id: str, payload: CommandConfirmRequest):
+    with _command_lock:
+        command = _pending_commands.get(command_id)
+        if not command:
+            raise HTTPException(status_code=404, detail="指令不存在或服务已重启，请重新解析")
+        if command["status"] == "EXECUTED":
+            return {"status": "success", "data": _public_command(command), "idempotent": True}
+        if command["status"] != "PENDING_CONFIRMATION":
+            raise HTTPException(status_code=409, detail="指令当前不可执行")
+        if int(payload.expected_version) != int(command["version"]):
+            raise HTTPException(status_code=409, detail="指令内容已变化，请检查最新预览后再确认")
+        if command["data_mode"] != _active_data_mode:
+            raise HTTPException(status_code=409, detail="数据模式已切换，请重新生成指令")
+        if datetime.now() >= datetime.fromisoformat(command["expires_at"]):
+            command["status"] = "EXPIRED"
+            raise HTTPException(status_code=410, detail="指令已过期，请重新生成")
+        preview = _command_preview_for(command)
+        command["preview"] = preview
+        if not preview["can_execute"]:
+            raise HTTPException(status_code=409, detail="指令未通过持仓校验")
+        command["status"] = "EXECUTING"
+        draft = dict(command["draft"])
+        note = str(draft.get("notes") or "").strip()
+        draft["notes"] = f"{note} [自然语言指令:{command_id}]".strip()
+        try:
+            if command.get("intent") == "cashflow.dividend.create":
+                draft["source_type"] = "natural_language"
+                draft["source_id"] = command_id
+                result = add_dividend(DividendEntry(**draft))
+            elif command.get("intent") in {"cashflow.interest.create", "cashflow.external.create"}:
+                result = _persist_generic_cashflow(draft, source_id=command_id)
+            else:
+                result = add_trade(TradeEntry(**draft))
+        except Exception:
+            command["status"] = "PENDING_CONFIRMATION"
+            raise
+        command["status"] = "EXECUTED"
+        command["executed_at"] = datetime.now().isoformat(timespec="seconds")
+        command["result"] = result.get("data")
+        return {"status": "success", "data": _public_command(command), "idempotent": False}
+
+
+def _cashflow_frame() -> pd.DataFrame:
+    df = storage_mgr._read_csv_safe(storage_mgr.cashflows_path, DIVIDEND_COLUMNS)
+    for column in DIVIDEND_COLUMNS:
+        if column not in df.columns:
+            df[column] = ""
+    return df
+
+
+@app.get("/api/dividends")
+def get_dividends(year: Optional[int] = None, asset_code: Optional[str] = None):
+    df = _cashflow_frame()
+    if df.empty:
+        return []
+    dividend_mask = df["type"].fillna("").astype(str).str.lower().isin({"dividend", "distribution"})
+    df = df[dividend_mask].copy()
+    if year is not None:
+        df = df[df["date"].fillna("").astype(str).str[:4] == str(year)]
+    if asset_code:
+        df = df[df["asset_code"].fillna("").astype(str).str.upper() == asset_code.strip().upper()]
+    if df.empty:
+        return []
+    return df.sort_values(["date", "uid"], ascending=[False, False]).fillna("").to_dict(orient="records")
+
+
+@app.post("/api/dividends")
+def add_dividend(entry: DividendEntry):
+    payload = entry.model_dump() if hasattr(entry, "model_dump") else entry.dict()
+    preview = _dividend_preview(payload)
+    if not preview["can_execute"]:
+        raise HTTPException(status_code=400, detail="；".join(preview["missing_fields"] + preview["warnings"]))
+    uid = str(payload.get("uid") or uuid.uuid4())
+    row = {
+        "uid": uid,
+        "date": str(payload["payment_date"]),
+        "type": "dividend",
+        "asset_code": str(payload["asset_code"]).upper(),
+        "asset_name": str(payload.get("asset_name") or ""),
+        "asset_type": str(payload.get("asset_type") or ""),
+        "market": str(payload.get("market") or ""),
+        "currency": str(payload.get("currency") or "CNY").upper(),
+        "amount_basis": str(payload.get("amount_basis") or "total"),
+        "per_share_amount": payload.get("per_share_amount"),
+        "quantity": payload.get("quantity"),
+        "gross_local": preview["gross_local"],
+        "tax_local": preview["tax_local"],
+        "net_local": preview["net_local"],
+        "fx_rate": preview["fx_rate"],
+        "gross_cny": preview["gross_cny"],
+        "tax_cny": preview["tax_cny"],
+        "net_cny": preview["net_cny"],
+        "amount_cny": preview["net_cny"],
+        "source_type": str(payload.get("source_type") or "manual"),
+        "source_id": str(payload.get("source_id") or ""),
+        "notes": str(payload.get("notes") or ""),
+    }
+    storage_mgr._append_csv_safe(storage_mgr.cashflows_path, pd.DataFrame([row]), unique_cols=["uid"])
+    return {"status": "success", "data": row}
+
+
+@app.delete("/api/dividends/{uid}")
+def delete_dividend(uid: str):
+    df = _cashflow_frame()
+    if df.empty or not (df["uid"].fillna("").astype(str) == str(uid)).any():
+        raise HTTPException(status_code=404, detail="分红记录不存在")
+    storage_mgr._backup()
+    df = df[df["uid"].fillna("").astype(str) != str(uid)]
+    if df.empty:
+        storage_mgr.cashflows_path.unlink(missing_ok=True)
+    else:
+        df.to_csv(storage_mgr.cashflows_path, index=False)
+    return {"status": "success", "deleted": uid}
+
+
+def _income_events() -> List[Dict[str, Any]]:
+    events: List[Dict[str, Any]] = []
+    cashflows = _cashflow_frame()
+    cashflow_rows = cashflows.fillna("").to_dict(orient="records") if not cashflows.empty else []
+    for row in cashflow_rows:
+        cashflow_type = str(row.get("type") or "").lower()
+        if cashflow_type not in {"dividend", "distribution", "interest", "coupon"}:
+            continue
+        income_type = "dividend" if cashflow_type in {"dividend", "distribution"} else "interest"
+        net_cny = _to_float(row.get("net_cny") or row.get("amount_cny"))
+        events.append({
+            "event_id": str(row.get("uid") or ""),
+            "date": str(row.get("date") or ""),
+            "year": str(row.get("date") or "")[:4],
+            "income_type": income_type,
+            "income_type_label": "分红收益" if income_type == "dividend" else "利息收益",
+            "asset_code": str(row.get("asset_code") or ""),
+            "asset_name": str(row.get("asset_name") or ""),
+            "currency": str(row.get("currency") or "CNY"),
+            "amount_local": _to_float(row.get("net_local")),
+            "amount_cny": round(net_cny, 2),
+            "gross_cny": round(_to_float(row.get("gross_cny") or row.get("amount_cny")), 2),
+            "tax_cny": round(_to_float(row.get("tax_cny")), 2),
+            "source": "cashflows",
+            "notes": str(row.get("notes") or ""),
+        })
+
+    trades = storage_mgr._read_csv_safe(storage_mgr.trades_path, _trade_columns())
+    realized = _realized_pnl_by_trade_uid(trades)
+    if not trades.empty:
+        for _, row in trades.iterrows():
+            uid = str(row.get("uid") or "")
+            pnl = realized.get(uid)
+            if not pnl:
+                continue
+            trade_date = str(row.get("date") or "")
+            events.append({
+                "event_id": uid,
+                "date": trade_date,
+                "year": trade_date[:4],
+                "income_type": "sale_realized",
+                "income_type_label": "卖出已实现收益",
+                "asset_code": str(row.get("asset_code") or "").upper(),
+                "asset_name": str(row.get("asset_name") or ""),
+                "currency": str(row.get("currency") or "CNY").upper(),
+                "amount_local": _to_float(pnl.get("realized_pnl_local")),
+                "amount_cny": _to_float(pnl.get("realized_pnl_cny")),
+                "gross_cny": _to_float(pnl.get("proceeds_cny")),
+                "tax_cny": round(_to_float(row.get("tax")) * _trade_fx_to_cny(row.to_dict()), 2),
+                "source": "trades",
+                "notes": str(row.get("notes") or ""),
+            })
+    return sorted(events, key=lambda item: (str(item.get("date") or ""), str(item.get("event_id") or "")), reverse=True)
+
+
+@app.get("/api/income/events")
+def get_income_events(year: Optional[int] = None):
+    rows = _income_events()
+    return [row for row in rows if year is None or row["year"] == str(year)]
+
+
+@app.get("/api/income/annual")
+def get_annual_income():
+    annual: Dict[str, Dict[str, Any]] = {}
+    by_asset: Dict[tuple, Dict[str, Any]] = {}
+    for event in _income_events():
+        year = str(event.get("year") or "")
+        if not year:
+            continue
+        bucket = annual.setdefault(year, {
+            "year": int(year),
+            "dividend_income_cny": 0.0,
+            "interest_income_cny": 0.0,
+            "sale_realized_pnl_cny": 0.0,
+            "total_realized_income_cny": 0.0,
+            "dividend_count": 0,
+            "interest_count": 0,
+            "sale_count": 0,
+        })
+        amount = _to_float(event.get("amount_cny"))
+        if event["income_type"] == "dividend":
+            bucket["dividend_income_cny"] += amount
+            bucket["dividend_count"] += 1
+        elif event["income_type"] == "interest":
+            bucket["interest_income_cny"] += amount
+            bucket["interest_count"] += 1
+        else:
+            bucket["sale_realized_pnl_cny"] += amount
+            bucket["sale_count"] += 1
+        bucket["total_realized_income_cny"] += amount
+        key = (year, event.get("asset_code"), event.get("asset_name"))
+        asset_bucket = by_asset.setdefault(key, {
+            "year": int(year),
+            "asset_code": event.get("asset_code"),
+            "asset_name": event.get("asset_name"),
+            "dividend_income_cny": 0.0,
+            "interest_income_cny": 0.0,
+            "sale_realized_pnl_cny": 0.0,
+            "total_realized_income_cny": 0.0,
+        })
+        field = {
+            "dividend": "dividend_income_cny",
+            "interest": "interest_income_cny",
+        }.get(event["income_type"], "sale_realized_pnl_cny")
+        asset_bucket[field] += amount
+        asset_bucket["total_realized_income_cny"] += amount
+    for row in list(annual.values()) + list(by_asset.values()):
+        for field in ["dividend_income_cny", "interest_income_cny", "sale_realized_pnl_cny", "total_realized_income_cny"]:
+            row[field] = round(_to_float(row.get(field)), 2)
+    return {
+        "years": sorted(annual.values(), key=lambda row: row["year"], reverse=True),
+        "by_asset": sorted(by_asset.values(), key=lambda row: (row["year"], row["total_realized_income_cny"]), reverse=True),
+        "definition": "卖出收益按平均成本法计算已实现盈亏；分红和利息按税后净额计入。卖出本金不计入收益；外部入金和外部出金不计入投资收益。",
+    }
 
 
 @app.get("/api/trades")
@@ -498,6 +1676,14 @@ def get_trade_position_summary():
     if df.empty:
         return []
     return _build_trade_position_summary(df)
+
+
+@app.get("/api/assets/performance")
+def get_asset_performance():
+    df = storage_mgr._read_csv_safe(storage_mgr.trades_path, _trade_columns())
+    if df.empty:
+        return {"summary": {}, "assets": [], "sell_events": []}
+    return _build_asset_performance(df)
 
 
 @app.get("/api/trades/history")
@@ -673,7 +1859,7 @@ def delete_capital_rotation(rotation_id: str):
 @app.get("/api/fx/latest")
 def get_latest_fx_rates():
     pairs = [("USD", "CNY"), ("CNY", "USD"), ("HKD", "CNY"), ("CNY", "HKD")]
-    return {f"{base}_{quote}": _fetch_fx_rate(base, quote) for base, quote in pairs}
+    return {f"{base}_{quote}": _fetch_fx_rate(base, quote, refresh=True) for base, quote in pairs}
 
 @app.get("/api/assets")
 def get_assets(include_hidden: bool = False):
@@ -693,6 +1879,46 @@ def get_assets(include_hidden: bool = False):
     df = df.fillna("")
     return df.to_dict(orient="records")
 
+
+@app.get("/api/assets/summary")
+def get_asset_snapshot_summary():
+    assets = get_assets(include_hidden=False)
+    layer_order = ["第一层", "第二层", "第三层", "未分层"]
+    layer_totals = {name: 0.0 for name in layer_order}
+    latest_date = ""
+    for asset in assets:
+        layer_text = str(asset.get("layer") or "")
+        if "第一" in layer_text or layer_text.strip() == "一":
+            layer = "第一层"
+        elif "第二" in layer_text or layer_text.strip() == "二":
+            layer = "第二层"
+        elif "第三" in layer_text or layer_text.strip() == "三":
+            layer = "第三层"
+        else:
+            layer = "未分层"
+        layer_totals[layer] += _to_float(asset.get("value_cny"))
+        latest_date = max(latest_date, str(asset.get("date") or ""))
+    total = sum(layer_totals.values())
+    colors = {"第一层": "#16a34a", "第二层": "#f59e0b", "第三层": "#dc2626", "未分层": "#94a3b8"}
+    distribution = [
+        {
+            "layer": layer,
+            "value_cny": round(layer_totals[layer], 2),
+            "allocation_pct": round(layer_totals[layer] / total * 100, 4) if total > 0 else 0.0,
+            "color": colors[layer],
+        }
+        for layer in layer_order
+        if layer_totals[layer] > 0
+    ]
+    return {
+        "as_of": latest_date,
+        "asset_count": len(assets),
+        "total_asset_cny": round(total, 2),
+        "layer_distribution": distribution,
+        "definition": "总资产取当前可见资产的最新估值快照 value_cny 之和；每项资产只计入其最新一条估值。",
+        "source": "valuations_latest_visible",
+    }
+
 @app.get("/api/assets/current-prices")
 def get_current_prices(live: bool = False):
     if not storage_mgr.valuations_path.exists():
@@ -707,10 +1933,10 @@ def get_current_prices(live: bool = False):
     df = df.fillna("")
 
     assets = [asset for asset in df.to_dict(orient="records") if _is_stock_asset(asset)]
-    fx_results = _fetch_fx_rates_for_assets(assets)
+    fx_results = _fetch_fx_rates_for_assets(assets, refresh=True)
     trade_costs = _load_trade_cost_basis()
-    price_results = _fetch_us_return_prices(assets, use_live=live)
-    price_results.update(_fetch_ah_return_prices(assets))
+    price_results = _fetch_us_return_prices(assets, use_live=live, refresh_close=not live)
+    price_results.update(_fetch_ah_return_prices(assets, refresh_close=True))
 
     rows = []
     for asset in assets:
@@ -815,13 +2041,13 @@ def _is_stock_asset(asset: Dict[str, object]) -> bool:
     asset_type = str(asset.get("asset_type", ""))
     return "股票" in asset_type or "Stock" in asset_type
 
-def _fetch_fx_rates_for_assets(assets: List[Dict[str, object]]) -> Dict[str, Dict[str, object]]:
+def _fetch_fx_rates_for_assets(assets: List[Dict[str, object]], refresh: bool = False) -> Dict[str, Dict[str, object]]:
     currencies = sorted({str(asset.get("currency", "CNY") or "CNY").upper() for asset in assets})
     results: Dict[str, Dict[str, object]] = {}
     for currency in currencies:
         if currency == "CNY":
             continue
-        results[currency] = _fetch_fx_rate(currency, "CNY")
+        results[currency] = _fetch_fx_rate(currency, "CNY", refresh=refresh)
     return results
 
 def _load_trade_cost_basis() -> Dict[str, Dict[str, object]]:
@@ -846,9 +2072,9 @@ def _is_us_market_open(now: Optional[datetime] = None) -> bool:
         return False
     return dt_time(9, 30) <= now_et.time() < dt_time(16, 0)
 
-def _fetch_us_return_prices(assets: List[Dict[str, object]], use_live: bool):
+def _fetch_us_return_prices(assets: List[Dict[str, object]], use_live: bool, refresh_close: bool = False):
     if not use_live:
-        return _fetch_us_price_requests(assets, "previous_close", PROVIDER_CACHE_TTL_SECONDS)
+        return _fetch_us_price_requests(assets, "previous_close", PROVIDER_CACHE_TTL_SECONDS, refresh_close=refresh_close)
 
     live_results = _fetch_us_price_requests(assets, "live", LIVE_PRICE_CACHE_TTL_SECONDS)
     failed_assets = [asset for asset in assets if normalize_market(str(asset.get("market", ""))) == Market.US and not live_results.get(str(asset.get("asset_code", "")).strip().upper(), ProviderResult.failure("registry", "missing live result")).ok]
@@ -857,22 +2083,17 @@ def _fetch_us_return_prices(assets: List[Dict[str, object]], use_live: bool):
         live_results.update(fallback_results)
     return live_results
 
-def _fetch_ah_return_prices(assets: List[Dict[str, object]]):
-    results = _fetch_market_price_requests(assets, {Market.CN_A}, CN_A_CLOSE_PRICE_SOURCES, PROVIDER_CACHE_TTL_SECONDS)
-    results.update(_fetch_market_price_requests(assets, {Market.HK}, HK_CLOSE_PRICE_SOURCES, PROVIDER_CACHE_TTL_SECONDS))
+def _fetch_ah_return_prices(assets: List[Dict[str, object]], refresh_close: bool = False):
+    results = _fetch_market_price_requests(assets, {Market.CN_A}, CN_A_CLOSE_PRICE_SOURCES, PROVIDER_CACHE_TTL_SECONDS, refresh_close=refresh_close)
+    results.update(_fetch_market_price_requests(assets, {Market.HK}, HK_CLOSE_PRICE_SOURCES, PROVIDER_CACHE_TTL_SECONDS, refresh_close=refresh_close))
     return results
 
 
 def _historical_price_progress_payload() -> Dict[str, object]:
     _ensure_runtime_storage_state()
-    store = _historical_price_store or HistoricalPriceStore(storage_mgr.historical_prices_path)
+    store = _ensure_market_data_repository().prices
     path = storage_mgr.historical_prices_path
-    rows = 0
-    if path.exists():
-        try:
-            rows = max(sum(1 for _ in path.open("r", encoding="utf-8-sig")) - 1, 0)
-        except OSError:
-            rows = 0
+    rows = store.row_count()
     running = _historical_build_thread is not None and _historical_build_thread.is_alive()
     return {
         **store.progress.to_dict(),
@@ -936,6 +2157,29 @@ def get_provider_historical_progress():
     return {"status": "success", "data": _historical_price_progress_payload()}
 
 
+@app.get("/api/market-data/status")
+def get_market_data_status():
+    repo = _ensure_market_data_repository()
+    provider_cache_bytes = storage_mgr.provider_cache_path.stat().st_size if storage_mgr.provider_cache_path.exists() else 0
+    return {
+        "status": "success",
+        "data": {
+            **repo.status(),
+            "provider_cache_path": str(storage_mgr.provider_cache_path),
+            "provider_cache_bytes": provider_cache_bytes,
+            "close_and_fx_persist_to_provider_cache": False,
+            "live_cache_ttl_seconds": LIVE_PRICE_CACHE_TTL_SECONDS,
+        },
+    }
+
+
+@app.post("/api/market-data/migrate-provider-cache")
+def migrate_provider_market_data():
+    storage_mgr._backup()
+    stats = _ensure_market_data_repository().migrate_provider_price_cache(storage_mgr.provider_cache_path)
+    return {"status": "success", "data": stats}
+
+
 @app.post("/api/provider/historical-build")
 def start_provider_historical_build():
     global _historical_build_thread
@@ -949,7 +2193,13 @@ def start_provider_historical_build():
         _historical_build_thread.start()
     return {"status": "success", "data": _historical_price_progress_payload()}
 
-def _fetch_market_price_requests(assets: List[Dict[str, object]], markets: set, allowed_provider_ids: set, cache_ttl_seconds: int):
+def _fetch_market_price_requests(
+    assets: List[Dict[str, object]],
+    markets: set,
+    allowed_provider_ids: set,
+    cache_ttl_seconds: int,
+    refresh_close: bool = False,
+):
     requests = {}
     for asset in assets:
         symbol = str(asset.get("asset_code", "")).strip().upper()
@@ -972,7 +2222,17 @@ def _fetch_market_price_requests(assets: List[Dict[str, object]], markets: set, 
 
     results = {}
     pending = {}
+    price_store = _ensure_market_data_repository().prices
     for symbol, request in requests.items():
+        local = price_store.latest_close(
+            symbol,
+            request.market,
+            request.as_of,
+            allow_stale_days=0 if refresh_close else -1,
+        )
+        if local is not None:
+            results[symbol] = _tag_price_result(local, "previous_close")
+            continue
         cache_key = _provider_cache_key(request, allowed_provider_ids)
         cached = _get_provider_cache(cache_key, cache_ttl_seconds)
         if cached is not None:
@@ -984,6 +2244,7 @@ def _fetch_market_price_requests(assets: List[Dict[str, object]], markets: set, 
         return results
 
     max_workers = min(8, len(pending))
+    store_entries = []
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
         futures = {
             executor.submit(registry.fetch, request, allowed_provider_ids): (symbol, cache_key)
@@ -995,11 +2256,26 @@ def _fetch_market_price_requests(assets: List[Dict[str, object]], markets: set, 
                 result = _tag_price_result(future.result(), "previous_close")
                 results[symbol] = result
                 _set_provider_cache(cache_key, result)
+                if result.ok:
+                    request = pending[symbol][0]
+                    store_entries.append({
+                        "symbol": symbol,
+                        "market": request.market,
+                        "trade_date": request.as_of,
+                        "price_kind": "close",
+                        "result": result,
+                    })
             except Exception as error:
                 results[symbol] = ProviderResult.failure("registry", str(error))
+    price_store.upsert_results(store_entries)
     return results
 
-def _fetch_us_price_requests(assets: List[Dict[str, object]], price_kind: str, cache_ttl_seconds: int):
+def _fetch_us_price_requests(
+    assets: List[Dict[str, object]],
+    price_kind: str,
+    cache_ttl_seconds: int,
+    refresh_close: bool = False,
+):
     requests = {}
     request_symbols = {}
     for asset in assets:
@@ -1025,7 +2301,18 @@ def _fetch_us_price_requests(assets: List[Dict[str, object]], price_kind: str, c
 
     results = {}
     pending = {}
+    price_store = _ensure_market_data_repository().prices
     for symbol, request in requests.items():
+        if price_kind == "previous_close":
+            local = price_store.latest_close(
+                symbol,
+                Market.US,
+                request.as_of,
+                allow_stale_days=0 if refresh_close else -1,
+            )
+            if local is not None:
+                results[symbol] = _tag_provider_symbol_result(_tag_price_result(local, price_kind), request_symbols.get(symbol, symbol))
+                continue
         cache_key = _provider_cache_key(request, US_CLOSE_PRICE_SOURCES)
         cached = _get_provider_cache(cache_key, cache_ttl_seconds)
         if cached is not None:
@@ -1037,6 +2324,7 @@ def _fetch_us_price_requests(assets: List[Dict[str, object]], price_kind: str, c
         return results
 
     max_workers = min(8, len(pending))
+    store_entries = []
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
         futures = {
             executor.submit(registry.fetch, request, US_CLOSE_PRICE_SOURCES): (symbol, cache_key)
@@ -1050,8 +2338,18 @@ def _fetch_us_price_requests(assets: List[Dict[str, object]], price_kind: str, c
                 result = _tag_provider_symbol_result(result, request_symbols.get(symbol, symbol))
                 results[symbol] = result
                 _set_provider_cache(cache_key, result)
+                if result.ok and price_kind == "previous_close":
+                    request = pending[symbol][0]
+                    store_entries.append({
+                        "symbol": symbol,
+                        "market": Market.US,
+                        "trade_date": request.as_of,
+                        "price_kind": "close",
+                        "result": result,
+                    })
             except Exception as error:
                 results[symbol] = ProviderResult.failure("registry", str(error))
+    price_store.upsert_results(store_entries)
     return results
 
 def _tag_price_result(result: ProviderResult, price_kind: str) -> ProviderResult:
@@ -1108,7 +2406,7 @@ def _historical_fx_columns() -> List[str]:
 
 
 def _read_historical_fx_df() -> pd.DataFrame:
-    df = storage_mgr._read_csv_safe(storage_mgr.historical_fx_path, _historical_fx_columns())
+    df = pd.DataFrame(_ensure_market_data_repository().fx.rows(), columns=_historical_fx_columns())
     for col in _historical_fx_columns():
         if col not in df.columns:
             df[col] = ""
@@ -1120,18 +2418,7 @@ def _read_historical_fx_df() -> pd.DataFrame:
 
 
 def _latest_saved_fx_row(currency: str, target_currency: str, as_of: date) -> Optional[Dict[str, object]]:
-    df = _read_historical_fx_df()
-    if df.empty:
-        return None
-    matches = df[
-        (df["currency"].astype(str).str.upper() == str(currency or "").upper())
-        & (df["target_currency"].astype(str).str.upper() == str(target_currency or "").upper())
-        & (df["date"].astype(str) <= as_of.isoformat())
-    ]
-    if matches.empty:
-        return None
-    matches = matches.sort_values("date", kind="mergesort")
-    return matches.iloc[-1].to_dict()
+    return _ensure_market_data_repository().fx.latest(currency, target_currency, as_of)
 
 
 def _saved_fx_result(currency: str, target_currency: str, as_of: date) -> Optional[Dict[str, object]]:
@@ -1154,18 +2441,10 @@ def _saved_fx_result(currency: str, target_currency: str, as_of: date) -> Option
 
 
 def _save_historical_fx(currency: str, target_currency: str, as_of: date, rate: float, source: str, error: str = "") -> None:
-    row = {
-        "date": as_of.isoformat(),
-        "currency": str(currency or "").upper(),
-        "target_currency": str(target_currency or "").upper(),
-        "close": round(_to_float(rate), 8),
-        "source": str(source or "historical_fx"),
-        "error": str(error or ""),
-    }
-    storage_mgr._append_csv_safe(storage_mgr.historical_fx_path, pd.DataFrame([row]), unique_cols=["date", "currency", "target_currency"])
+    _ensure_market_data_repository().fx.upsert(currency, target_currency, as_of, rate, source, error)
 
 
-def _fetch_fx_rate(currency: str, target_currency: str, as_of: Optional[date] = None):
+def _fetch_fx_rate(currency: str, target_currency: str, as_of: Optional[date] = None, refresh: bool = False):
     requested_date = as_of or date.today()
     source_currency = str(currency or "").strip().upper()
     dest_currency = str(target_currency or "").strip().upper()
@@ -1175,7 +2454,7 @@ def _fetch_fx_rate(currency: str, target_currency: str, as_of: Optional[date] = 
         return {"ok": True, "rate": 1.0, "source": "identity", "date": requested_date.isoformat(), "raw": {"date": requested_date.isoformat()}}
 
     saved_result = _saved_fx_result(source_currency, dest_currency, requested_date)
-    if saved_result is not None and str(saved_result.get("date") or "") == requested_date.isoformat():
+    if saved_result is not None and (not refresh or str(saved_result.get("date") or "") == requested_date.isoformat()):
         return saved_result
 
     request = DataRequest(
@@ -1196,13 +2475,21 @@ def _fetch_fx_rate(currency: str, target_currency: str, as_of: Optional[date] = 
     if result.ok:
         rate_value = _extract_rate(result.data)
         if rate_value > 0:
-            _save_historical_fx(source_currency, dest_currency, requested_date, rate_value, result.source)
+            result_date = requested_date
+            raw_date = str((result.raw or {}).get("date") or "") if isinstance(result.raw, dict) else ""
+            if raw_date:
+                try:
+                    result_date = date.fromisoformat(raw_date[:10])
+                except ValueError:
+                    result_date = requested_date
+            _save_historical_fx(source_currency, dest_currency, result_date, rate_value, result.source)
             return {
                 "ok": True,
                 "rate": rate_value,
                 "source": result.source,
-                "date": result.raw.get("date", "") if isinstance(result.raw, dict) else "",
+                "date": result_date.isoformat(),
                 "raw": result.raw,
+                "stale": result_date != requested_date,
             }
 
     fallback_saved = saved_result or _saved_fx_result(source_currency, dest_currency, requested_date)
@@ -1238,7 +2525,13 @@ def _provider_cache_data_type(cache_key: tuple) -> str:
 
 
 def _should_cache_provider_result(cache_key: tuple) -> bool:
-    return _provider_cache_data_type(cache_key) != "live"
+    data_type = _provider_cache_data_type(cache_key)
+    category = str(cache_key[0] if cache_key else "").upper()
+    if data_type == "live":
+        return False
+    if data_type == "previous_close" and category in {"PRICE", "FX"}:
+        return False
+    return True
 
 
 def _provider_cache_request_key(cache_key: tuple) -> str:
@@ -1374,57 +2667,51 @@ def _append_provider_cache_file(cache_key: tuple, result: ProviderResult) -> Non
         df_new.to_csv(storage_mgr.provider_cache_path, index=False)
 
 def _get_provider_cache(cache_key: tuple, ttl_seconds: int = PROVIDER_CACHE_TTL_SECONDS):
+    cached = _provider_cache.get(cache_key)
+    if cached:
+        fetched_at, result = cached
+        if time.time() - fetched_at <= ttl_seconds:
+            return result
+        _provider_cache.pop(cache_key, None)
     if not _should_cache_provider_result(cache_key):
         return None
-    cached = _provider_cache.get(cache_key)
     if not cached:
         disk_cached = _read_provider_cache_file(cache_key, ttl_seconds)
         if disk_cached is not None:
             _provider_cache[cache_key] = (time.time(), disk_cached)
         return disk_cached
-    fetched_at, result = cached
-    if time.time() - fetched_at > ttl_seconds:
-        _provider_cache.pop(cache_key, None)
-        return _read_provider_cache_file(cache_key, ttl_seconds)
-    return result
+    return _read_provider_cache_file(cache_key, ttl_seconds)
 
 def _set_provider_cache(cache_key: tuple, result) -> None:
-    if not _should_cache_provider_result(cache_key):
-        return
     if not getattr(result, "ok", False):
         return
     _provider_cache[cache_key] = (time.time(), result)
-    _append_provider_cache_file(cache_key, result)
+    if _should_cache_provider_result(cache_key):
+        _append_provider_cache_file(cache_key, result)
 
 
 def _fetch_asset_close(asset_code: str, market: str, currency: str, as_of: date):
-    if normalize_market(market) != Market.US:
-        return {"ok": False, "price": None, "source": "manual", "date": "", "error": "historical close provider not configured for this market"}
-
-    request = DataRequest(
-        category=DataCategory.PRICE,
-        symbol=asset_code,
-        market=Market.US,
-        asset_type=AssetType.EQUITY,
-        currency=currency,
-        as_of=as_of + timedelta(days=1),
-        fields=("price",),
-        params={"price_kind": "previous_close"},
-    )
-    cache_key = _provider_cache_key(request, US_CLOSE_PRICE_SOURCES)
-    cached_result = _get_provider_cache(cache_key)
-    result = cached_result if cached_result is not None else registry.fetch(request, allowed_provider_ids=US_CLOSE_PRICE_SOURCES)
-    if cached_result is None:
-        _set_provider_cache(cache_key, result)
-    if result.ok:
+    market_enum = normalize_market(market)
+    if market_enum not in {Market.US, Market.CN_A, Market.HK}:
+        return {"ok": False, "price": None, "source": "local_market_data", "date": "", "error": "unsupported market"}
+    price_store = _ensure_market_data_repository().prices
+    local = price_store.latest_close(asset_code, market_enum, as_of, allow_stale_days=7)
+    if local is not None:
         return {
             "ok": True,
-            "price": _extract_price(result.data),
-            "source": result.source,
-            "date": result.raw.get("date", "") if isinstance(result.raw, dict) else "",
+            "price": _extract_price(local.data),
+            "source": local.source,
+            "date": str((local.raw or {}).get("date") or (local.as_of.isoformat() if local.as_of else "")),
             "error": "",
+            "from_historical": True,
         }
-    return {"ok": False, "price": None, "source": result.source, "date": "", "error": result.error or "provider price unavailable"}
+    return {
+        "ok": False,
+        "price": None,
+        "source": "local_market_data",
+        "date": "",
+        "error": "local close unavailable; run market-data sync to backfill",
+    }
 
 
 def _parse_iso_date_param(value: str, field_name: str) -> date:
@@ -1617,7 +2904,7 @@ def _saved_provider_company_facts(symbol: str) -> Dict[str, Any]:
 
 def _fetch_provider_company_facts(symbol: str) -> Dict[str, Any]:
     saved_row = _saved_provider_company_facts(symbol)
-    if saved_row:
+    if saved_row and str(saved_row.get("description") or "").strip():
         return {"row": saved_row, "source": "local", "saved": True}
 
     request = DataRequest(
@@ -1634,6 +2921,8 @@ def _fetch_provider_company_facts(symbol: str) -> Dict[str, Any]:
     if cached_result is None:
         _set_provider_cache(cache_key, result)
     if not result.ok:
+        if saved_row:
+            return {"row": saved_row, "source": "local-stale", "saved": True, "warning": result.error or "provider company facts unavailable"}
         raise HTTPException(status_code=400, detail=result.error or "provider company facts unavailable")
     row = dict(result.data or {}) if isinstance(result.data, dict) else {}
     if row:
@@ -2624,27 +3913,233 @@ def _build_trade_position_summary(df: pd.DataFrame) -> List[Dict[str, object]]:
     return summaries
 
 
+def _annualized_return(return_pct_decimal: float, holding_days: int) -> Optional[float]:
+    if holding_days <= 0:
+        return None
+    base = 1.0 + return_pct_decimal
+    if base <= 0:
+        return None
+    try:
+        return (math.pow(base, 365.0 / holding_days) - 1.0) * 100.0
+    except (OverflowError, ValueError):
+        return None
+
+
+def _date_ordinal(value: object) -> Optional[int]:
+    try:
+        return date.fromisoformat(str(value or "")[:10]).toordinal()
+    except ValueError:
+        return None
+
+
+def _ordinal_date(value: Optional[float]) -> str:
+    if value is None or value <= 0:
+        return ""
+    try:
+        return date.fromordinal(int(round(value))).isoformat()
+    except (OverflowError, ValueError):
+        return ""
+
+
+def _build_asset_performance(df: pd.DataFrame) -> Dict[str, object]:
+    work = df.copy()
+    for col in ["quantity", "price", "fee", "tax", "fx_rate", "net_local"]:
+        if col in work.columns:
+            work[col] = pd.to_numeric(work[col], errors="coerce").fillna(0.0)
+    for col in ["uid", "date", "asset_code", "asset_name", "market", "currency", "side", "notes"]:
+        if col not in work.columns:
+            work[col] = ""
+        work[col] = work[col].fillna("").astype(str)
+    work["asset_code"] = work["asset_code"].str.upper()
+    work["side"] = work["side"].str.upper()
+    work["_row_order"] = range(len(work))
+    work = work.sort_values(["asset_code", "date", "_row_order"], kind="mergesort")
+
+    latest_assets = _latest_asset_snapshot_map(include_hidden=True)
+    assets: List[Dict[str, object]] = []
+    sell_events: List[Dict[str, object]] = []
+
+    for asset_code, grp in work.groupby("asset_code"):
+        quantity = 0.0
+        cost_local = 0.0
+        weighted_entry_ordinal = 0.0
+        realized_local = 0.0
+        total_buy_local = 0.0
+        total_sell_local = 0.0
+        total_fees_local = 0.0
+        buy_count = 0
+        sell_count = 0
+        first_trade_date = ""
+        last_trade_date = ""
+        last_row = grp.iloc[-1]
+
+        for _, row in grp.iterrows():
+            side = str(row.get("side") or "").upper()
+            trade_date = str(row.get("date") or "")
+            trade_ordinal = _date_ordinal(trade_date)
+            if trade_date and not first_trade_date:
+                first_trade_date = trade_date
+            if trade_date:
+                last_trade_date = trade_date
+
+            q = _to_float(row.get("quantity"))
+            net_local = _to_float(row.get("net_local"))
+            fee_local = _to_float(row.get("fee")) + _to_float(row.get("tax"))
+            total_fees_local += fee_local
+
+            if side == "BUY":
+                previous_cost = cost_local
+                quantity += q
+                cost_local += net_local
+                total_buy_local += net_local
+                buy_count += 1
+                if cost_local > 0 and trade_ordinal:
+                    weighted_entry_ordinal = (
+                        (weighted_entry_ordinal * previous_cost) + (trade_ordinal * net_local)
+                    ) / cost_local if previous_cost > 0 else float(trade_ordinal)
+                continue
+
+            if side == "RESET":
+                quantity = q
+                cost_local = net_local
+                weighted_entry_ordinal = float(trade_ordinal or 0)
+                continue
+
+            if side != "SELL" or quantity <= 0:
+                continue
+
+            sell_count += 1
+            sell_qty = min(q, quantity)
+            avg_local_before_sell = cost_local / quantity if quantity else 0.0
+            sold_cost_local = avg_local_before_sell * sell_qty
+            pnl_local = net_local - sold_cost_local
+            realized_local += pnl_local
+            total_sell_local += net_local
+
+            entry_date = _ordinal_date(weighted_entry_ordinal)
+            holding_days = 0
+            if trade_ordinal and weighted_entry_ordinal:
+                holding_days = max(int(trade_ordinal - weighted_entry_ordinal), 0)
+            return_pct = (pnl_local / sold_cost_local) if sold_cost_local > 0 else 0.0
+            annualized = _annualized_return(return_pct, holding_days)
+            fx_rate = _trade_fx_to_cny(row.to_dict())
+            sell_events.append({
+                "uid": str(row.get("uid") or ""),
+                "date": trade_date,
+                "asset_code": asset_code,
+                "asset_name": str(row.get("asset_name") or ""),
+                "market": str(row.get("market") or ""),
+                "currency": str(row.get("currency") or ""),
+                "quantity": round(sell_qty, 8),
+                "avg_cost_local": round(avg_local_before_sell, 6),
+                "sold_cost_local": round(sold_cost_local, 6),
+                "proceeds_local": round(net_local, 6),
+                "realized_pnl_local": round(pnl_local, 6),
+                "realized_pnl_cny": round(pnl_local * fx_rate, 2),
+                "return_pct": round(return_pct * 100, 2),
+                "annualized_return_pct": round(annualized, 2) if annualized is not None else None,
+                "holding_days": holding_days,
+                "avg_entry_date": entry_date,
+                "notes": str(row.get("notes") or ""),
+            })
+
+            cost_local -= sold_cost_local
+            quantity -= sell_qty
+            if abs(quantity) < 1e-10:
+                quantity = 0.0
+                cost_local = 0.0
+                weighted_entry_ordinal = 0.0
+
+        latest = latest_assets.get(asset_code, {})
+        market = str(last_row.get("market") or latest.get("market") or "")
+        currency = str(last_row.get("currency") or latest.get("currency") or "CNY").upper()
+        fallback_price = _to_float(latest.get("price")) or (cost_local / quantity if quantity > 0 else _to_float(last_row.get("price")))
+        current_price = _latest_asset_price(asset_code, market, currency, fallback_price) if quantity > 0 else fallback_price
+        fx_rate = _latest_asset_fx(currency, _to_float(latest.get("fx_rate")) or 1.0)
+        market_value_local = quantity * current_price
+        unrealized_local = market_value_local - cost_local if quantity > 0 else 0.0
+        total_pnl_local = realized_local + unrealized_local
+        avg_cost_local = cost_local / quantity if quantity > 0 else 0.0
+        current_return_pct = (unrealized_local / cost_local) if cost_local > 0 else 0.0
+        current_holding_days = 0
+        today_ord = date.today().toordinal()
+        if weighted_entry_ordinal and quantity > 0:
+            current_holding_days = max(int(today_ord - weighted_entry_ordinal), 0)
+        current_annualized = _annualized_return(current_return_pct, current_holding_days)
+        lifecycle_base = total_buy_local if total_buy_local > 0 else cost_local
+        lifecycle_return_pct = (total_pnl_local / lifecycle_base) if lifecycle_base > 0 else 0.0
+        lifecycle_start_ord = _date_ordinal(first_trade_date)
+        lifecycle_days = max(today_ord - lifecycle_start_ord, 0) if lifecycle_start_ord else 0
+        lifecycle_annualized = _annualized_return(lifecycle_return_pct, lifecycle_days)
+
+        assets.append({
+            "asset_code": asset_code,
+            "asset_name": str(last_row.get("asset_name") or latest.get("asset_name") or ""),
+            "market": market,
+            "currency": currency,
+            "position_qty": round(quantity, 8),
+            "avg_cost_local": round(avg_cost_local, 6),
+            "position_cost_local": round(cost_local, 6),
+            "position_cost_cny": round(cost_local * fx_rate, 2),
+            "current_price": round(current_price, 6),
+            "market_value_local": round(market_value_local, 6),
+            "market_value_cny": round(market_value_local * fx_rate, 2),
+            "realized_pnl_local": round(realized_local, 6),
+            "realized_pnl_cny": round(realized_local * fx_rate, 2),
+            "unrealized_pnl_local": round(unrealized_local, 6),
+            "unrealized_pnl_cny": round(unrealized_local * fx_rate, 2),
+            "total_pnl_local": round(total_pnl_local, 6),
+            "total_pnl_cny": round(total_pnl_local * fx_rate, 2),
+            "current_return_pct": round(current_return_pct * 100, 2),
+            "current_annualized_return_pct": round(current_annualized, 2) if current_annualized is not None else None,
+            "lifecycle_return_pct": round(lifecycle_return_pct * 100, 2),
+            "lifecycle_annualized_return_pct": round(lifecycle_annualized, 2) if lifecycle_annualized is not None else None,
+            "current_holding_days": current_holding_days,
+            "lifecycle_days": lifecycle_days,
+            "avg_entry_date": _ordinal_date(weighted_entry_ordinal),
+            "first_trade_date": first_trade_date,
+            "last_trade_date": last_trade_date,
+            "buy_count": buy_count,
+            "sell_count": sell_count,
+            "trade_count": int(len(grp)),
+            "total_buy_local": round(total_buy_local, 6),
+            "total_sell_local": round(total_sell_local, 6),
+            "total_fees_local": round(total_fees_local, 6),
+            "status": "OPEN" if quantity > 0 else "CLOSED",
+            "cost_method": "AVERAGE_COST",
+        })
+
+    assets.sort(key=lambda item: _to_float(item.get("total_pnl_cny")), reverse=True)
+    sell_events.sort(key=lambda item: str(item.get("date") or ""), reverse=True)
+    summary = {
+        "asset_count": len(assets),
+        "open_asset_count": len([item for item in assets if item["status"] == "OPEN"]),
+        "closed_asset_count": len([item for item in assets if item["status"] == "CLOSED"]),
+        "realized_pnl_cny": round(sum(_to_float(item.get("realized_pnl_cny")) for item in assets), 2),
+        "unrealized_pnl_cny": round(sum(_to_float(item.get("unrealized_pnl_cny")) for item in assets), 2),
+        "total_pnl_cny": round(sum(_to_float(item.get("total_pnl_cny")) for item in assets), 2),
+        "market_value_cny": round(sum(_to_float(item.get("market_value_cny")) for item in assets), 2),
+        "sell_event_count": len(sell_events),
+        "cost_method": "AVERAGE_COST",
+    }
+    return {"summary": summary, "assets": assets, "sell_events": sell_events}
+
+
 def _latest_asset_price(asset_code: str, market: str, currency: str, fallback_price: float) -> float:
     market_enum = normalize_market(market)
-    if market_enum == Market.US:
-        result = _fetch_asset_close(asset_code, market, currency, date.today())
-        if result.get("ok"):
-            return _to_float(result.get("price"))
-        return fallback_price
-
-    if market_enum in {Market.CN_A, Market.HK}:
-        request = DataRequest(
-            category=DataCategory.PRICE,
-            symbol=asset_code,
+    if market_enum in {Market.US, Market.CN_A, Market.HK}:
+        local = _ensure_market_data_repository().prices.latest_close(asset_code, market_enum, date.today(), allow_stale_days=-1)
+        if local is not None:
+            return _extract_price(local.data)
+        result = registry.get_latest_price(
+            asset_code,
             market=market_enum,
             asset_type=AssetType.EQUITY,
-            currency=currency,
             as_of=date.today(),
-            fields=("price",),
-            params={"price_kind": "previous_close"},
+            mode="close",
+            allow_stale_days=7,
+            currency_hint=currency,
         )
-        allowed_sources = HK_CLOSE_PRICE_SOURCES if market_enum == Market.HK else CN_A_CLOSE_PRICE_SOURCES
-        result = registry.fetch(request, allowed_provider_ids=allowed_sources)
         if result.ok:
             return _extract_price(result.data)
 

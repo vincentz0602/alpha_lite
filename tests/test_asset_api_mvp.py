@@ -1,8 +1,12 @@
 import sys
 import tempfile
 import unittest
+import asyncio
+import json
 from datetime import date
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 ASSET_DIR = ROOT / "asset"
@@ -13,8 +17,12 @@ if str(ASSET_DIR) not in sys.path:
 
 import app.api as api
 import agents.app.api as agent_api
+import agents.domain.agents.value_research as value_research_agent
+import domain.intent_parser as intent_parser
+import domain.slot_resolvers as slot_resolvers
+from llm.deepseek import DeepSeekLLM
 from storage.manager import StorageManager
-from providers.contracts import DataCategory, ProviderResult
+from providers.contracts import DataCategory, Market, ProviderResult
 
 
 class AssetApiMvpTests(unittest.TestCase):
@@ -27,7 +35,16 @@ class AssetApiMvpTests(unittest.TestCase):
         api._live_storage_mgr = self.storage
         api._debug_storage_mgr = StorageManager(Path(self._tmp.name) / "debug")
         api._active_data_mode = "live"
+        api._market_data_repo = None
+        api._historical_price_store = None
+        api.registry.use_historical_price_store(None)
         api._provider_cache.clear()
+        api._pending_commands.clear()
+        self._orig_recognize_intent = api.recognize_intent
+        api.recognize_intent = lambda text: intent_parser.recognize_intent(
+            text,
+            model_call=lambda *_: (_ for _ in ()).throw(RuntimeError("offline test")),
+        )
 
         self._orig_fetch_fx_rate = api._fetch_fx_rate
         self._orig_latest_asset_price = api._latest_asset_price
@@ -39,8 +56,10 @@ class AssetApiMvpTests(unittest.TestCase):
         self._orig_fetch_provider_line_items = api._fetch_provider_line_items
         self._orig_fetch_provider_market_cap = api._fetch_provider_market_cap
         self._orig_fetch_provider_price_bars = api._fetch_provider_price_bars
+        self._orig_value_research_synthesis = value_research_agent._deepseek_synthesis
+        value_research_agent._deepseek_synthesis = lambda *args, **kwargs: None
 
-        api._fetch_fx_rate = lambda currency, target_currency, as_of=None: {
+        api._fetch_fx_rate = lambda currency, target_currency, as_of=None, refresh=False: {
             "ok": True,
             "rate": 7.2 if str(currency).upper() == "USD" else 1.0,
             "source": "test",
@@ -61,9 +80,15 @@ class AssetApiMvpTests(unittest.TestCase):
         api._fetch_provider_line_items = self._orig_fetch_provider_line_items
         api._fetch_provider_market_cap = self._orig_fetch_provider_market_cap
         api._fetch_provider_price_bars = self._orig_fetch_provider_price_bars
+        value_research_agent._deepseek_synthesis = self._orig_value_research_synthesis
+        api.recognize_intent = self._orig_recognize_intent
         api._provider_cache.clear()
+        api._pending_commands.clear()
         api._live_storage_mgr = None
         api._debug_storage_mgr = None
+        api._market_data_repo = None
+        api._historical_price_store = None
+        api.registry.use_historical_price_store(None)
         api._active_data_mode = "live"
         self._tmp.cleanup()
 
@@ -85,6 +110,468 @@ class AssetApiMvpTests(unittest.TestCase):
         self.assertEqual(len(trades), 1)
         self.assertEqual(trades[0]["notes"], "opened with note alias")
         self.assertEqual(trades[0]["source_type"], "manual_trade")
+
+    def test_natural_language_trade_requires_confirmation_and_is_idempotent(self):
+        parsed = api.parse_natural_language_command(api.NaturalLanguageCommandRequest(
+            text="今天以86.5美元买入10股PDD，佣金1美元，理由：恢复目标仓位"
+        ))["data"]
+
+        self.assertEqual(parsed["status"], "PENDING_CONFIRMATION")
+        self.assertEqual(parsed["draft"]["asset_code"], "PDD")
+        self.assertEqual(parsed["draft"]["quantity"], 10)
+        self.assertEqual(parsed["preview"]["position_after"], 10)
+        self.assertEqual(api.get_trades("PDD"), [])
+
+        request = api.CommandConfirmRequest(expected_version=parsed["version"])
+        first = api.confirm_natural_language_command(parsed["command_id"], request)
+        second = api.confirm_natural_language_command(parsed["command_id"], request)
+
+        self.assertFalse(first["idempotent"])
+        self.assertTrue(second["idempotent"])
+        self.assertEqual(len(api.get_trades("PDD")), 1)
+
+    def test_natural_language_sell_preview_blocks_overselling(self):
+        parsed = api.parse_natural_language_command(api.NaturalLanguageCommandRequest(
+            text="以100美元卖出2股PDD"
+        ))["data"]
+
+        self.assertFalse(parsed["preview"]["can_execute"])
+        self.assertTrue(parsed["preview"]["warnings"])
+
+    def test_natural_language_missing_price_returns_editable_draft(self):
+        parsed = api.parse_natural_language_command(api.NaturalLanguageCommandRequest(
+            text="今天买入10股PDD"
+        ))["data"]
+
+        self.assertEqual(parsed["status"], "PENDING_CONFIRMATION")
+        self.assertIsNone(parsed["draft"]["price"])
+        self.assertIn("成交价", parsed["preview"]["missing_fields"])
+        self.assertFalse(parsed["preview"]["can_execute"])
+
+    def test_intent_prompt_recognizes_distribution_analysis(self):
+        result = intent_parser.recognize_intent(
+            "我想知道我现在低风险的资产占比多少，收益如何",
+            model_call=lambda *_: {
+                "intent": "asset_distribution_analysis",
+                "confidence": 0.98,
+                "normalized_request": "查询低风险资产占比和收益",
+                "operation": None,
+                "entities": {},
+                "query": {
+                    "metrics": ["allocation", "return"],
+                    "risk_level": "low",
+                    "group_by": "risk_level",
+                },
+                "missing_fields": [],
+                "reason": "用户要求按风险层分析组合",
+            },
+        )
+
+        self.assertEqual(result["intent"], "asset_distribution_analysis")
+        self.assertEqual(result["query"]["risk_level"], "low")
+        self.assertEqual(result["parser"], "deepseek")
+
+    def test_intent_slots_drive_trade_draft_for_natural_word_order(self):
+        api.recognize_intent = lambda _text: intent_parser.recognize_intent(
+            "今天买了30股PDD 84.5",
+            model_call=lambda *_: {
+                "intent": "asset_adjustment",
+                "confidence": 0.99,
+                "normalized_request": "今天以84.5买入30股PDD",
+                "operation": "buy",
+                "entities": {"asset_code": "PDD", "quantity": 30, "price": 84.5},
+                "query": {},
+                "missing_fields": [],
+                "reason": "已发生买入交易",
+            },
+        )
+
+        parsed = api.parse_natural_language_command(api.NaturalLanguageCommandRequest(
+            text="今天买了30股PDD 84.5"
+        ))["data"]
+
+        self.assertEqual(parsed["recognized_intent"], "asset_adjustment")
+        self.assertEqual(parsed["draft"]["quantity"], 30)
+        self.assertEqual(parsed["draft"]["price"], 84.5)
+
+    def test_distribution_intent_returns_read_only_analysis(self):
+        result = api.parse_natural_language_command(api.NaturalLanguageCommandRequest(
+            text="我想知道我现在低风险的资产占比多少，收益如何"
+        ))["data"]
+
+        self.assertEqual(result["intent"], "asset_distribution_analysis")
+        self.assertEqual(result["status"], "COMPLETED")
+        self.assertIn("allocation_pct", result["analysis"]["summary"])
+        self.assertFalse(api._pending_commands)
+
+    def test_unknown_intent_exposes_deepseek_candidate_for_debug(self):
+        api.recognize_intent = lambda _text: intent_parser.recognize_intent(
+            "每当PDD跌破80美元提醒我",
+            model_call=lambda *_: {
+                "intent": "unknown",
+                "candidate_intent": "asset_price_alert",
+                "interpretation": "为PDD创建跌破80美元的价格提醒",
+                "confidence": 0.97,
+                "normalized_request": "创建PDD价格提醒",
+                "operation": None,
+                "entities": {"asset_code": "PDD", "price": 80, "currency": "USD"},
+                "query": {},
+                "missing_fields": [],
+                "reason": "用户要求未来条件触发通知，不属于当前三类意图",
+            },
+        )
+
+        result = api.parse_natural_language_command(api.NaturalLanguageCommandRequest(
+            text="每当PDD跌破80美元提醒我"
+        ))["data"]
+
+        self.assertEqual(result["status"], "NEEDS_REVIEW")
+        self.assertEqual(result["recognition"]["candidate_intent"], "asset_price_alert")
+        self.assertEqual(result["recognition"]["parser"], "deepseek")
+        self.assertFalse(result["debug"]["persisted"])
+
+    def test_cashflow_phrase_is_forced_out_of_trade_domain(self):
+        api.recognize_intent = lambda _text: intent_parser.recognize_intent(
+            "今天茅台分红了14000块",
+            model_call=lambda *_: {
+                "intent": "asset_adjustment",
+                "candidate_intent": None,
+                "interpretation": "记录茅台分红14000元",
+                "confidence": 0.93,
+                "normalized_request": "记录茅台分红14000元",
+                "operation": "buy",
+                "entities": {"asset_name": "茅台", "price": 14000, "currency": "CNY"},
+                "query": {},
+                "missing_fields": [],
+                "reason": "模型错误地归为资产调整",
+            },
+        )
+
+        result = api.parse_natural_language_command(api.NaturalLanguageCommandRequest(
+            text="今天茅台分红了14000块"
+        ))["data"]
+
+        self.assertEqual(result["intent"], "cashflow.dividend.create")
+        self.assertEqual(result["status"], "PENDING_CONFIRMATION")
+        self.assertEqual(result["recognition"]["candidate_intent"], "record_dividend")
+        self.assertEqual(result["recognition"]["flow"], "record_dividend")
+        self.assertEqual(result["recognition"]["capability"]["status"], "matched")
+        self.assertTrue(result["recognition"]["domain_boundary_override"])
+        self.assertEqual(result["preview"]["gross_local"], 14000)
+        self.assertEqual(api.get_dividends(), [])
+
+    def test_per_share_dividend_resolves_portfolio_quantity_and_requires_confirmation(self):
+        self.storage.save_valuations(api.pd.DataFrame([{
+            "uid": "dbs-fund-snapshot",
+            "date": "2026-07-15",
+            "asset_code": "DBS",
+            "asset_name": "DBS香港账户",
+            "asset_type": "公募/私募基金 (Fund)",
+            "layer": "第二层",
+            "market": "美股",
+            "currency": "USD",
+            "quantity": 1000,
+            "price": 10,
+            "fx_rate": 7.2,
+            "value_cny": 72000,
+        }]))
+
+        parsed = api.parse_natural_language_command(api.NaturalLanguageCommandRequest(
+            text="2026年7月15日DBS基金每股分红0.05美元"
+        ))["data"]
+
+        self.assertEqual(parsed["intent"], "cashflow.dividend.create")
+        self.assertEqual(parsed["status"], "PENDING_CONFIRMATION")
+        self.assertEqual(parsed["draft"]["asset_code"], "DBS")
+        self.assertEqual(parsed["draft"]["asset_name"], "DBS香港账户")
+        self.assertEqual(parsed["draft"]["amount_basis"], "per_share")
+        self.assertEqual(parsed["draft"]["per_share_amount"], 0.05)
+        self.assertEqual(parsed["draft"]["quantity"], 1000)
+        self.assertEqual(parsed["preview"]["gross_local"], 50)
+        self.assertEqual(parsed["preview"]["net_cny"], 360)
+        self.assertNotIn("asset_code", parsed["recognition"]["missing_slots"])
+        self.assertEqual(api.get_dividends(), [])
+
+        request = api.CommandConfirmRequest(expected_version=parsed["version"])
+        first = api.confirm_natural_language_command(parsed["command_id"], request)
+        second = api.confirm_natural_language_command(parsed["command_id"], request)
+
+        self.assertFalse(first["idempotent"])
+        self.assertTrue(second["idempotent"])
+        rows = api.get_dividends(2026, "DBS")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(float(rows[0]["net_cny"]), 360)
+
+    def test_annual_income_combines_sale_realized_pnl_and_net_dividends(self):
+        api.add_trade(api.TradeEntry(
+            trade_date="2026-01-10", asset_code="TEST", asset_name="Test Asset",
+            market="A股", currency="CNY", side="BUY", quantity=10, price=100,
+        ))
+        api.add_trade(api.TradeEntry(
+            trade_date="2026-06-10", asset_code="TEST", asset_name="Test Asset",
+            market="A股", currency="CNY", side="SELL", quantity=10, price=120,
+        ))
+        api.add_dividend(api.DividendEntry(
+            payment_date="2026-07-15", asset_code="TEST", asset_name="Test Asset",
+            market="A股", currency="CNY", amount_basis="total",
+            gross_amount=60, tax=10, net_amount=50, fx_rate=1,
+        ))
+
+        annual = api.get_annual_income()
+        row = next(item for item in annual["years"] if item["year"] == 2026)
+
+        self.assertEqual(row["sale_realized_pnl_cny"], 200)
+        self.assertEqual(row["dividend_income_cny"], 50)
+        self.assertEqual(row["total_realized_income_cny"], 250)
+        self.assertIn("卖出本金不计入收益", annual["definition"])
+
+    def test_strict_action_api_interest_requires_confirmation_then_persists(self):
+        draft_response = api.execute_copilot_actions(api.ActionExecuteRequest(
+            actions=[{
+                "action_type": "CALL_TOOL",
+                "tool_name": "cashflow.record_interest",
+                "arguments": {
+                    "date": "2026-07-15", "amount": 120, "currency": "CNY",
+                    "asset_code": "CASH_CNY", "notes": "活期利息",
+                },
+            }],
+            user_text="今天收到活期利息120元",
+            flow="record_interest",
+            current_date="2026-07-15",
+        ))["data"]
+
+        draft_result = next(iter(draft_response["results"].values()))
+        command_id = draft_result["command_id"]
+        self.assertEqual(draft_result["status"], "PENDING_CONFIRMATION")
+        self.assertTrue(api._cashflow_frame().empty)
+
+        confirm_response = api.execute_copilot_actions(api.ActionExecuteRequest(
+            actions=[{
+                "action_type": "CALL_TOOL",
+                "tool_name": "command.confirm",
+                "arguments": {"command_id": command_id, "expected_version": 1},
+            }],
+            user_text="确认",
+            flow="confirm_command",
+            current_date="2026-07-15",
+        ))["data"]
+
+        self.assertEqual(confirm_response["status"], "COMPLETED")
+        rows = api._cashflow_frame()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows.iloc[0]["type"], "interest")
+        self.assertEqual(float(rows.iloc[0]["net_cny"]), 120)
+        annual = api.get_annual_income()
+        year = next(item for item in annual["years"] if item["year"] == 2026)
+        self.assertEqual(year["interest_income_cny"], 120)
+        self.assertEqual(year["total_realized_income_cny"], 120)
+
+    def test_asset_snapshot_summary_uses_all_latest_assets_and_three_layers(self):
+        self.storage.save_valuations(api.pd.DataFrame([
+            {"uid": "l1", "date": "2026-07-15", "asset_code": "L1", "asset_name": "Layer 1", "asset_type": "Cash", "layer": "第一层", "market": "现金", "currency": "CNY", "quantity": 100, "price": 1, "fx_rate": 1, "value_cny": 100},
+            {"uid": "l2", "date": "2026-07-15", "asset_code": "L2", "asset_name": "Layer 2", "asset_type": "Fund", "layer": "第二层", "market": "场外", "currency": "CNY", "quantity": 200, "price": 1, "fx_rate": 1, "value_cny": 200},
+            {"uid": "l3", "date": "2026-07-15", "asset_code": "L3", "asset_name": "Layer 3", "asset_type": "Stock", "layer": "第三层", "market": "A股", "currency": "CNY", "quantity": 300, "price": 1, "fx_rate": 1, "value_cny": 300},
+        ]))
+
+        summary = api.get_asset_snapshot_summary()
+        by_layer = {row["layer"]: row for row in summary["layer_distribution"]}
+
+        self.assertEqual(summary["total_asset_cny"], 600)
+        self.assertEqual(summary["asset_count"], 3)
+        self.assertEqual(by_layer["第一层"]["value_cny"], 100)
+        self.assertEqual(by_layer["第二层"]["value_cny"], 200)
+        self.assertEqual(by_layer["第三层"]["value_cny"], 300)
+        self.assertEqual(sum(row["allocation_pct"] for row in by_layer.values()), 100)
+
+    def test_parser_info_exposes_prompt_and_non_reasoning_model(self):
+        info = api.get_command_parser_info()
+
+        self.assertEqual(info["model"], "deepseek-v4-pro")
+        self.assertTrue(info["chain_of_thought_enabled"])
+        self.assertIn("record_cashflow", info["prompt"])
+        self.assertIn("record_trade", info["flow_registry"])
+
+    def test_command_generator_native_schema_routes_trade(self):
+        result = intent_parser.recognize_intent(
+            "今天买了30股PDD 84.5",
+            model_call=lambda *_: {
+                "speech_act": "record",
+                "domain": "trade",
+                "flow": "record_trade",
+                "confidence": 0.99,
+                "interpretation": "记录今天买入30股PDD的交易",
+                "candidate_flows": [{"flow": "record_trade", "confidence": 0.99, "reason": "包含已发生买入"}],
+                "commands": [
+                    {"type": "start_flow", "flow": "record_trade"},
+                    {"type": "set_slot", "slot": "asset_code", "value": "PDD", "source_text": "PDD", "inferred": False},
+                ],
+                "slots": {"side": "BUY", "asset_code": "PDD", "quantity": 30, "price": 84.5},
+                "missing_slots": [],
+                "decision_trace": {
+                    "recognized_cues": ["买了", "30股", "PDD", "84.5"],
+                    "selected_because": "描述了一笔已经发生的证券买入",
+                    "alternatives_rejected": [{"flow": "simulate_trade", "reason": "没有假设语气"}],
+                    "assumptions": [],
+                },
+            },
+        )
+
+        self.assertEqual(result["intent"], "asset_adjustment")
+        self.assertEqual(result["flow"], "record_trade")
+        self.assertEqual(result["entities"]["quantity"], 30)
+        self.assertEqual(result["capability"]["status"], "matched")
+        self.assertTrue(result["decision_trace"]["recognized_cues"])
+
+    def test_streamed_reasoning_is_attached_to_normalized_debug_result(self):
+        result = intent_parser.recognize_intent_from_model_result(
+            "今天买了30股PDD 84.5",
+            {
+                "speech_act": "record",
+                "domain": "trade",
+                "flow": "record_trade",
+                "confidence": 0.99,
+                "slots": {"side": "BUY", "asset_code": "PDD", "quantity": 30, "price": 84.5},
+                "decision_trace": {"recognized_cues": ["买了", "30股"]},
+            },
+            reasoning_content="先识别为已发生交易，再检查必需字段。",
+        )
+
+        self.assertEqual(result["parser"], "deepseek_stream")
+        self.assertIn("已发生交易", result["debug"]["reasoning_content"])
+        self.assertEqual(result["flow"], "record_trade")
+
+    def test_asset_resolver_prefers_existing_portfolio_asset(self):
+        recognition = {
+            "flow": "query_asset_price",
+            "intent": "asset_query",
+            "entities": {"asset_name": "紫金矿业"},
+            "query": {},
+            "slots": {"asset_name": "紫金矿业"},
+            "capability": {"status": "matched"},
+            "decision_trace": {},
+        }
+        resolved = slot_resolvers.resolve_typed_slots(
+            recognition,
+            [{"asset_code": "601899", "asset_name": "紫金矿业", "market": "A股", "currency": "CNY"}],
+            original_text="我想查紫金矿业的价格",
+        )
+
+        self.assertEqual(resolved["asset_resolution"]["status"], "resolved")
+        self.assertEqual(resolved["asset_resolution"]["source"], "portfolio")
+        self.assertEqual(resolved["query"]["asset_code"], "601899")
+        self.assertTrue(resolved["asset_resolution"]["selected"]["in_portfolio"])
+
+    def test_asset_resolver_requires_market_for_non_portfolio_dual_listing(self):
+        recognition = {
+            "flow": "query_asset_price",
+            "intent": "asset_query",
+            "entities": {"asset_name": "紫金矿业"},
+            "query": {},
+            "slots": {"asset_name": "紫金矿业"},
+            "capability": {"status": "matched"},
+            "decision_trace": {},
+        }
+        ambiguous = slot_resolvers.resolve_typed_slots(
+            recognition, [], original_text="我想查紫金矿业的价格"
+        )
+        hk = slot_resolvers.resolve_typed_slots(
+            recognition, [], original_text="我想查港股紫金矿业的价格"
+        )
+
+        self.assertEqual(ambiguous["capability"]["status"], "ambiguous")
+        self.assertEqual(len(ambiguous["clarification"]["options"]), 2)
+        self.assertEqual(hk["query"]["asset_code"], "02899.HK")
+
+    def test_price_query_ambiguity_never_falls_back_to_all_assets(self):
+        api.recognize_intent = lambda _text: {
+            "flow": "query_asset_price",
+            "intent": "asset_query",
+            "speech_act": "query",
+            "domain": "market_data",
+            "entities": {"asset_name": "紫金矿业"},
+            "query": {},
+            "slots": {"asset_name": "紫金矿业"},
+            "capability": {"status": "matched", "available": True},
+            "decision_trace": {},
+        }
+
+        result = api.parse_natural_language_command(api.NaturalLanguageCommandRequest(
+            text="我想查紫金矿业的价格"
+        ))["data"]
+
+        self.assertEqual(result["status"], "NEEDS_CLARIFICATION")
+        self.assertEqual(result["recognition"]["asset_resolution"]["status"], "ambiguous")
+        self.assertNotIn("analysis", result)
+
+    def test_time_resolver_normalizes_relative_period(self):
+        resolved = slot_resolvers.resolve_time_slot(
+            {"query": {}, "slots": {}},
+            "查询紫金矿业近一周的价格",
+            current_date=date(2026, 7, 11),
+        )
+
+        self.assertEqual(resolved["normalized"]["start"], "2026-07-04")
+        self.assertEqual(resolved["normalized"]["end"], "2026-07-11")
+
+    def test_deepseek_stream_preserves_finish_reason_and_usage(self):
+        chunks = [
+            SimpleNamespace(choices=[SimpleNamespace(
+                delta=SimpleNamespace(reasoning_content="分析", content=None), finish_reason=None
+            )], usage=None),
+            SimpleNamespace(choices=[SimpleNamespace(
+                delta=SimpleNamespace(reasoning_content=None, content='{"ok":true}'), finish_reason="stop"
+            )], usage=None),
+            SimpleNamespace(choices=[], usage=SimpleNamespace(
+                model_dump=lambda: {"completion_tokens": 12, "completion_tokens_details": {"reasoning_tokens": 8}}
+            )),
+        ]
+        client = DeepSeekLLM()
+        client._client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(
+            create=lambda **_kwargs: chunks
+        )))
+
+        events = list(client.stream_chat_with_reasoning(
+            system_prompt="test", user_message="test", max_tokens=4096
+        ))
+
+        self.assertEqual([event["type"] for event in events], ["reasoning", "content", "finish", "usage"])
+        self.assertEqual(events[2]["finish_reason"], "stop")
+        self.assertEqual(events[3]["usage"]["completion_tokens_details"]["reasoning_tokens"], 8)
+
+    @patch("alpha_lite.llm.get_llm")
+    def test_command_stream_routes_strict_actions_instead_of_free_text(self, get_llm):
+        action_json = json.dumps({
+            "flow": "clarify_action",
+            "flow_risk": "none",
+            "actions": [{
+                "action_type": "REQUEST_CLARIFICATION",
+                "tool_name": "system.request_clarification",
+                "arguments": {"required_slots": ["comparison_basis"], "question_code": "INTRADAY_COMPARISON_BASIS"},
+                "reason_code": "INTRADAY_COMPARISON_BASIS",
+            }],
+            "decision_trace": {"recognized_cues": ["今天"], "selected_because": "比较基准不明确", "assumptions": []},
+        }, ensure_ascii=False)
+
+        class FakeLlm:
+            def stream_chat_with_reasoning(self, **_kwargs):
+                yield {"type": "reasoning", "delta": "识别比较基准"}
+                yield {"type": "content", "delta": action_json}
+                yield {"type": "finish", "finish_reason": "stop"}
+
+        get_llm.return_value = FakeLlm()
+        response = api.stream_natural_language_command(api.NaturalLanguageCommandRequest(text="今天资产变化了多少？"))
+
+        async def consume():
+            chunks = []
+            async for chunk in response.body_iterator:
+                chunks.append(chunk.decode("utf-8") if isinstance(chunk, bytes) else str(chunk))
+            return "".join(chunks)
+
+        events = [json.loads(line) for line in asyncio.run(consume()).splitlines() if line.strip()]
+        result = next(event["payload"] for event in events if event["type"] == "result")
+        self.assertEqual(result["data"]["status"], "NEEDS_CLARIFICATION")
+        self.assertEqual(result["data"]["actions"][0]["tool_name"], "system.request_clarification")
+        self.assertEqual(result["data"]["recognition"]["parser"], "deepseek_stream_action_generator")
 
     def test_archive_closed_asset_keeps_history_but_hides_from_current_assets(self):
         api.add_trade(api.TradeEntry(
@@ -123,7 +610,7 @@ class AssetApiMvpTests(unittest.TestCase):
         trades = api.get_trades("PDD")
         self.assertEqual(len(trades), 2)
 
-    def test_provider_cache_persists_non_live_and_skips_live(self):
+    def test_provider_cache_keeps_market_quotes_in_memory_and_persists_non_market_data(self):
         previous_close_key = (
             "PRICE", "PDD", "US", "EQUITY", "USD", None, "2026-05-30",
             ("price",), (("price_kind", "previous_close"),), ("fmp",),
@@ -135,22 +622,27 @@ class AssetApiMvpTests(unittest.TestCase):
         result = ProviderResult.success("fmp", {"price": 123}, raw={"date": "2026-05-30"})
 
         api._set_provider_cache(previous_close_key, result)
-        self.assertTrue(self.storage.provider_cache_path.exists())
-        disk_text_before = self.storage.provider_cache_path.read_text(encoding="utf-8")
-        self.assertIn("previous_close", disk_text_before)
-
-        api._provider_cache.clear()
         cached = api._get_provider_cache(previous_close_key)
         self.assertIsNotNone(cached)
         self.assertTrue(cached.ok)
         self.assertEqual(cached.source, "fmp")
+        self.assertFalse(self.storage.provider_cache_path.exists())
+
+        metrics_key = (
+            "FINANCIAL_METRICS", "PDD", "US", "EQUITY", "USD", None, "2026-05-30",
+            ("metrics",), (), ("fmp",),
+        )
+        api._set_provider_cache(metrics_key, ProviderResult.success("fmp", {"pe": 12.3}, raw={"date": "2026-05-30"}))
+        self.assertTrue(self.storage.provider_cache_path.exists())
+        disk_text_before = self.storage.provider_cache_path.read_text(encoding="utf-8")
+        self.assertIn("financial_metrics", disk_text_before)
+        self.assertNotIn("previous_close", disk_text_before)
 
         fx_key = (
             "FX", None, "GLOBAL", "FX", "USD", "CNY", "2026-05-30",
             ("rate",), (("rate_kind", "previous_close"),), ("fmp",),
         )
         api._set_provider_cache(fx_key, ProviderResult.success("fmp", 6.7657, raw={"date": "2026-05-29"}))
-        api._provider_cache.clear()
         cached_fx = api._get_provider_cache(fx_key)
         self.assertIsNotNone(cached_fx)
         self.assertEqual(cached_fx.data, 6.7657)
@@ -167,13 +659,16 @@ class AssetApiMvpTests(unittest.TestCase):
 
     def test_clear_cache_preserves_historical_prices(self):
         self.storage.historical_prices_path.write_text("symbol,market,trade_date,price_kind,price\nPDD,US,2026-05-30,close,100\n", encoding="utf-8")
+        self.storage.historical_fx_path.write_text("date,currency,target_currency,close,source,error\n2026-05-30,USD,CNY,7.2,fmp,\n", encoding="utf-8")
         self.storage.provider_cache_path.write_text("cache_id\n1\n", encoding="utf-8")
 
         response = api.clear_cache()
 
         self.assertTrue(self.storage.historical_prices_path.exists())
+        self.assertTrue(self.storage.historical_fx_path.exists())
         self.assertFalse(self.storage.provider_cache_path.exists())
         self.assertTrue(response["historical_prices_preserved"])
+        self.assertTrue(response["historical_fx_preserved"])
 
     def test_historical_build_progress_writes_latest_close(self):
         api.add_or_update_asset(api.AssetEntry(
@@ -343,8 +838,7 @@ class AssetApiMvpTests(unittest.TestCase):
         response = agent_api.get_agent_health()
 
         self.assertEqual(response["status"], "success")
-        self.assertIn("valuation", [item["id"] for item in response["data"]["supported_agents"]])
-        self.assertIn("warren_buffett", [item["id"] for item in response["data"]["supported_agents"]])
+        self.assertEqual([item["id"] for item in response["data"]["supported_agents"]], ["value_research"])
         self.assertIn("insider_trades", response["data"]["blocked_inputs"])
         self.assertFalse(response["data"]["provider_inputs"]["insider_trades"])
 
@@ -395,22 +889,15 @@ class AssetApiMvpTests(unittest.TestCase):
         response = agent_api.run_agent_mvp(agent_api.AgentRunRequest(
             ticker="NVDA",
             end_date="2026-05-31",
-            selected_agents=["valuation", "fundamentals", "ben_graham", "warren_buffett"],
+            selected_agents=["value_research"],
             user_question="现在更像便宜还是稳健？",
         ))
 
         self.assertEqual(response["status"], "success")
         self.assertEqual(response["data"]["ticker"], "NVDA")
-        self.assertEqual(len(response["data"]["reports"]), 4)
+        self.assertEqual(len(response["data"]["reports"]), 1)
         self.assertEqual(response["data"]["coverage"]["company_name"], "NVIDIA")
-        self.assertEqual(response["data"]["reports"][0]["agent_id"], "valuation")
-        self.assertEqual(response["data"]["reports"][3]["agent_id"], "warren_buffett")
-
-    def test_agents_page_route_returns_html(self):
-        html = agent_api.get_agents_page()
-
-        self.assertIn("Alpha Lite Agents", html)
-        self.assertIn("/api/agent/run", html)
+        self.assertEqual(response["data"]["reports"][0]["agent_id"], "value_research")
 
     def test_agent_run_persists_history_and_continues_existing_run(self):
         api._fetch_provider_company_facts = lambda symbol: {"row": {"ticker": symbol, "name": "NVIDIA"}, "source": "local", "saved": True}
@@ -458,7 +945,7 @@ class AssetApiMvpTests(unittest.TestCase):
         first = agent_api.run_agent_mvp(agent_api.AgentRunRequest(
             ticker="NVDA",
             end_date="2026-05-31",
-            selected_agents=["valuation"],
+            selected_agents=["value_research"],
             user_question="第一问",
         ))
         run_id = first["data"]["run_id"]
@@ -470,7 +957,7 @@ class AssetApiMvpTests(unittest.TestCase):
             run_id=run_id,
             ticker="NVDA",
             end_date="2026-05-31",
-            selected_agents=["valuation"],
+            selected_agents=["value_research"],
             user_question="第二问",
         ))
 
@@ -646,7 +1133,9 @@ class AssetApiMvpTests(unittest.TestCase):
         with self.assertRaises(api.HTTPException):
             api.get_rebalance_detail(rebalance_id)
 
-    def test_rebalance_preview_uses_local_currency_and_override_values(self):
+    @patch.object(api, "_fetch_ah_return_prices", return_value={})
+    @patch.object(api, "_fetch_us_return_prices", return_value={})
+    def test_rebalance_preview_uses_local_currency_and_override_values(self, _us_prices, _ah_prices):
         api.update_portfolio_groups([
             api.PortfolioGroup(
                 id="g1",
@@ -930,7 +1419,7 @@ class AssetApiMvpTests(unittest.TestCase):
         self.assertEqual(row["gain_cny"], 144.0)
 
     def test_current_prices_uses_recorded_fx_when_provider_fx_fails(self):
-        api._fetch_fx_rate = lambda currency, target_currency, as_of=None: {
+        api._fetch_fx_rate = lambda currency, target_currency, as_of=None, refresh=False: {
             "ok": False,
             "rate": None,
             "source": "fmp",
@@ -964,6 +1453,86 @@ class AssetApiMvpTests(unittest.TestCase):
         self.assertIn("fallback to recorded fx", row["fx_error"])
         self.assertEqual(row["current_value_cny"], 1540.0)
         self.assertEqual(row["price_source"], "fmp 最近收盘")
+
+    def test_close_price_batch_uses_local_csv_without_provider_call(self):
+        store = api._ensure_market_data_repository().prices
+        store.upsert_result(
+            "PDD", Market.US, api.date.today(), "close",
+            ProviderResult.success("fmp", 111, raw={"date": api.date.today().isoformat()}),
+        )
+        calls = []
+
+        def fake_fetch(request, allowed_provider_ids=None):
+            calls.append(request)
+            return ProviderResult.failure("registry", "local close should have been used")
+
+        api.registry.fetch = fake_fetch
+        results = api._fetch_us_return_prices([
+            {"asset_code": "PDD", "market": "美股", "currency": "USD"},
+        ], use_live=False)
+
+        self.assertEqual(results["PDD"].data, 111.0)
+        self.assertTrue(results["PDD"].raw["from_historical"])
+        self.assertEqual(calls, [])
+
+    def test_portfolio_timeseries_never_calls_provider_for_missing_close(self):
+        api.add_trade(api.TradeEntry(
+            trade_date="2026-05-30",
+            asset_code="600000",
+            asset_name="本地回放测试",
+            market="A股",
+            currency="CNY",
+            side="BUY",
+            quantity=10,
+            price=10,
+        ))
+        calls = []
+
+        def fake_fetch(request, allowed_provider_ids=None):
+            calls.append(request)
+            return ProviderResult.failure("registry", "network must not be used by timeseries")
+
+        api.registry.fetch = fake_fetch
+        rows = api.get_portfolio_timeseries("2026-05-30", "2026-06-01", "daily")
+
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(calls, [])
+        self.assertEqual(rows[-1]["holdings"][0]["price_source"], "trade")
+
+    def test_live_price_uses_memory_ttl_without_persisting_provider_cache(self):
+        calls = []
+
+        def fake_fetch(request, allowed_provider_ids=None):
+            calls.append(request.params.get("price_kind"))
+            return ProviderResult.success("fmp", {"price": 112}, raw={"date": "2026-05-30"})
+
+        api.registry.fetch = fake_fetch
+        assets = [{"asset_code": "PDD", "market": "美股", "currency": "USD"}]
+        first = api._fetch_us_price_requests(assets, "live", api.LIVE_PRICE_CACHE_TTL_SECONDS)
+        second = api._fetch_us_price_requests(assets, "live", api.LIVE_PRICE_CACHE_TTL_SECONDS)
+
+        self.assertEqual(first["PDD"].data, {"price": 112})
+        self.assertEqual(second["PDD"].data, {"price": 112})
+        self.assertEqual(calls, ["live"])
+        self.assertFalse(self.storage.provider_cache_path.exists())
+
+    def test_fx_uses_saved_close_by_default_and_refreshes_only_when_requested(self):
+        api._fetch_fx_rate = self._orig_fetch_fx_rate
+        api._save_historical_fx("USD", "CNY", api.date(2026, 5, 29), 7.18, "fmp")
+        calls = []
+
+        def fake_fetch(request, allowed_provider_ids=None):
+            calls.append(request.as_of)
+            return ProviderResult.success("fmp", 7.2, request.as_of, raw={"date": "2026-05-30"})
+
+        api.registry.fetch = fake_fetch
+        local = api._fetch_fx_rate("USD", "CNY", api.date(2026, 5, 30))
+        refreshed = api._fetch_fx_rate("USD", "CNY", api.date(2026, 5, 30), refresh=True)
+
+        self.assertEqual(local["rate"], 7.18)
+        self.assertTrue(local["stale"])
+        self.assertEqual(refreshed["rate"], 7.2)
+        self.assertEqual(len(calls), 1)
 
     def test_fx_is_fetched_once_per_day_and_saved_to_historical_fx(self):
         api._fetch_fx_rate = self._orig_fetch_fx_rate

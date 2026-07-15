@@ -2,36 +2,44 @@ from typing import Dict, List, Optional
 
 
 AGENT_CATALOG = {
-    "valuation": {
-        "label": "Valuation",
-        "description": "Look at valuation multiples, free cash flow yield, and market-cap context.",
-    },
-    "fundamentals": {
-        "label": "Fundamentals",
-        "description": "Review profitability, leverage, liquidity, and growth quality.",
-    },
-    "ben_graham": {
-        "label": "Ben Graham",
-        "description": "Check balance-sheet strength and basic margin-of-safety rules.",
-    },
-    "warren_buffett": {
-        "label": "Warren Buffett",
-        "description": "Favor durable returns on capital, cash generation, and conservative leverage.",
+    "value_research": {
+        "label": "Value Research",
+        "description": "Run auditable financial-strength, capital-efficiency, intrinsic-value, counter-thesis, and validation skills, then synthesize with DeepSeek.",
+        "skills": [
+            "business_model",
+            "operating_trends",
+            "financial_strength",
+            "capital_efficiency",
+            "intrinsic_value",
+            "counter_thesis",
+            "result_validation",
+        ],
+        "model": "deepseek-chat",
     },
 }
 
-AGENT_DEFAULT_IDS = ("valuation", "fundamentals", "ben_graham", "warren_buffett")
+AGENT_DEFAULT_IDS = ("value_research",)
 
 AGENT_LINE_ITEMS = (
     "revenue",
     "net_income",
     "free_cash_flow",
+    "operating_cash_flow",
+    "operating_income",
+    "gross_margin",
+    "operating_margin",
+    "capital_expenditure",
     "cash_and_equivalents",
     "total_debt",
     "shareholders_equity",
+    "total_assets",
+    "total_liabilities",
     "current_assets",
     "current_liabilities",
     "earnings_per_share",
+    "outstanding_shares",
+    "interest_expense",
+    "issuance_or_purchase_of_equity_shares",
 )
 
 

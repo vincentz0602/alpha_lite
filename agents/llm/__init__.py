@@ -1,15 +1,19 @@
-"""LLM integration module — DeepSeek client for agent reasoning."""
+"""LLM module — re-exports from alpha_lite.llm (backward compat)."""
 
-from agents.llm.client import (
+from alpha_lite.llm import (
+    BaseLLM,
+    DeepSeekLLM,
     call_llm,
     call_llm_json,
-    get_client,
-    reset_client,
+    get_llm,
+    reset_llm,
 )
 
 __all__ = [
+    "BaseLLM",
+    "DeepSeekLLM",
     "call_llm",
     "call_llm_json",
-    "get_client",
-    "reset_client",
+    "get_llm",
+    "reset_llm",
 ]

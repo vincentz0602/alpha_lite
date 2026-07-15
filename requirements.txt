@@ -6,5 +6,6 @@ pandas==3.0.3
 pydantic==2.13.4
 python-dotenv==1.2.2
 tushare==1.4.29
+akshare==1.18.64
 tzdata==2026.2
 openai==2.15.0

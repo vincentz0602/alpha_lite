@@ -1,9 +1,11 @@
 import csv
 import json
+import threading
+import uuid
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from providers.contracts import Market, ProviderResult
 
@@ -57,35 +59,38 @@ class HistoricalPriceStore:
     def __init__(self, path: str | Path):
         self.path = Path(path)
         self.progress = HistoricalPriceProgress()
+        self._lock = threading.RLock()
+        self._loaded = False
+        self._file_signature: Optional[Tuple[int, int]] = None
+        self._rows: List[Dict[str, str]] = []
+        self._close_index: Dict[Tuple[str, str], List[Dict[str, str]]] = {}
+        self._live_index: Dict[Tuple[str, str, str, str], Dict[str, str]] = {}
 
     def latest_close(self, symbol: str, market: Market, as_of: date, allow_stale_days: int = 7) -> Optional[ProviderResult]:
-        rows = [
-            row for row in self._read_rows()
-            if self._same_asset(row, symbol, market)
-            and row.get("price_kind") == "close"
-            and self._row_date(row) is not None
-            and self._row_date(row) <= as_of
-        ]
-        if allow_stale_days >= 0:
-            min_date = as_of - timedelta(days=allow_stale_days)
-            rows = [row for row in rows if self._row_date(row) >= min_date]
-        if not rows:
-            return None
-        row = max(rows, key=lambda item: self._row_date(item) or date.min)
-        return self._result_from_row(row, as_of, from_historical=True)
+        key = (self._normalize_symbol(symbol), self._market_value(market))
+        with self._lock:
+            self._ensure_loaded_locked()
+            min_date = as_of - timedelta(days=allow_stale_days) if allow_stale_days >= 0 else date.min
+            for row in reversed(self._close_index.get(key, [])):
+                row_date = self._row_date(row)
+                if row_date is None or row_date > as_of:
+                    continue
+                if row_date < min_date:
+                    break
+                return self._result_from_row(row, as_of, from_historical=True)
+        return None
 
     def live_sample(self, symbol: str, market: Market, trade_date: date, sample_bucket: str) -> Optional[ProviderResult]:
-        rows = [
-            row for row in self._read_rows()
-            if self._same_asset(row, symbol, market)
-            and row.get("price_kind") == "live"
-            and row.get("trade_date") == trade_date.isoformat()
-            and row.get("sample_bucket") == sample_bucket
-        ]
-        if not rows:
-            return None
-        row = max(rows, key=lambda item: item.get("updated_at") or "")
-        return self._result_from_row(row, trade_date, from_historical=True)
+        key = (
+            self._normalize_symbol(symbol),
+            self._market_value(market),
+            trade_date.isoformat(),
+            str(sample_bucket or ""),
+        )
+        with self._lock:
+            self._ensure_loaded_locked()
+            row = self._live_index.get(key)
+            return self._result_from_row(row, trade_date, from_historical=True) if row else None
 
     def upsert_result(
         self,
@@ -98,56 +103,51 @@ class HistoricalPriceStore:
         sample_bucket: str = "",
         sampled_at: str = "",
     ) -> None:
-        if not result.ok:
-            return
-        price = self._extract_price(result.data)
-        if price <= 0:
-            return
-        normalized_symbol = self._normalize_symbol(symbol)
-        market_value = self._market_value(market)
-        normalized_kind = str(price_kind or "close").strip().lower()
-        now = datetime.now().isoformat(timespec="seconds")
-        raw = dict(result.raw) if isinstance(result.raw, dict) else {}
-        raw.update({
-            "provider_id": result.source,
-            "price_kind": normalized_kind,
-            "from_historical": False,
+        self.upsert_results([{
+            "symbol": symbol,
+            "market": market,
+            "trade_date": trade_date,
+            "price_kind": price_kind,
+            "result": result,
             "sample_bucket": sample_bucket,
             "sampled_at": sampled_at,
-        })
-        new_row = {
-            "symbol": normalized_symbol,
-            "market": market_value,
-            "trade_date": trade_date.isoformat(),
-            "price_kind": normalized_kind,
-            "price": str(price),
-            "source": result.source,
-            "provider_id": result.source,
-            "sample_bucket": sample_bucket,
-            "sampled_at": sampled_at,
-            "raw_json": json.dumps(raw, ensure_ascii=False, default=str),
-            "warnings_json": json.dumps(result.warnings, ensure_ascii=False, default=str),
-            "updated_at": now,
-        }
+        }])
 
-        rows = self._read_rows()
-        key = (normalized_symbol, market_value, trade_date.isoformat(), normalized_kind, sample_bucket)
-        replaced = False
-        for index, row in enumerate(rows):
-            row_key = (
-                self._normalize_symbol(row.get("symbol")),
-                str(row.get("market") or ""),
-                str(row.get("trade_date") or ""),
-                str(row.get("price_kind") or ""),
-                str(row.get("sample_bucket") or ""),
+    def upsert_results(self, entries: List[Dict[str, object]]) -> int:
+        """Atomically upsert a batch and rebuild the in-memory index once."""
+        normalized_entries = [self._normalize_entry(entry) for entry in entries]
+        normalized_entries = [entry for entry in normalized_entries if entry is not None]
+        if not normalized_entries:
+            return 0
+
+        with self._lock:
+            self._ensure_loaded_locked()
+            rows_by_key = {self._row_key(row): row for row in self._rows}
+            for row in normalized_entries:
+                rows_by_key[self._row_key(row)] = row
+            rows = sorted(
+                rows_by_key.values(),
+                key=lambda row: (
+                    str(row.get("market") or ""),
+                    str(row.get("symbol") or ""),
+                    str(row.get("trade_date") or ""),
+                    str(row.get("price_kind") or ""),
+                    str(row.get("sample_bucket") or ""),
+                ),
             )
-            if row_key == key:
-                rows[index] = new_row
-                replaced = True
-                break
-        if not replaced:
-            rows.append(new_row)
-        self._write_rows(rows)
+            self._write_rows_locked(rows)
+            self._rows = rows
+            self._rebuild_indexes_locked()
+        return len(normalized_entries)
+
+    def refresh(self) -> None:
+        with self._lock:
+            self._ensure_loaded_locked(force=True)
+
+    def row_count(self) -> int:
+        with self._lock:
+            self._ensure_loaded_locked()
+            return len(self._rows)
 
     def start_progress(self, total_items: int) -> None:
         now = datetime.now().isoformat(timespec="seconds")
@@ -162,23 +162,133 @@ class HistoricalPriceStore:
         self.progress.updated_at = datetime.now().isoformat(timespec="seconds")
 
     def _read_rows(self) -> List[Dict[str, str]]:
-        if not self.path.exists():
-            return []
-        with self.path.open("r", encoding="utf-8-sig", newline="") as handle:
-            reader = csv.DictReader(handle)
-            rows = []
-            for row in reader:
-                normalized = {column: str(row.get(column) or "") for column in HISTORICAL_PRICE_COLUMNS}
-                rows.append(normalized)
-            return rows
+        with self._lock:
+            self._ensure_loaded_locked()
+            return [dict(row) for row in self._rows]
 
     def _write_rows(self, rows: List[Dict[str, str]]) -> None:
+        with self._lock:
+            self._write_rows_locked(rows)
+            self._rows = [dict(row) for row in rows]
+            self._rebuild_indexes_locked()
+
+    def _write_rows_locked(self, rows: List[Dict[str, str]]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.path.open("w", encoding="utf-8", newline="") as handle:
-            writer = csv.DictWriter(handle, fieldnames=HISTORICAL_PRICE_COLUMNS)
-            writer.writeheader()
-            for row in rows:
-                writer.writerow({column: row.get(column, "") for column in HISTORICAL_PRICE_COLUMNS})
+        temp_path = self.path.with_name(f".{self.path.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            with temp_path.open("w", encoding="utf-8", newline="") as handle:
+                writer = csv.DictWriter(handle, fieldnames=HISTORICAL_PRICE_COLUMNS)
+                writer.writeheader()
+                for row in rows:
+                    writer.writerow({column: row.get(column, "") for column in HISTORICAL_PRICE_COLUMNS})
+            temp_path.replace(self.path)
+            self._file_signature = self._current_signature()
+            self._loaded = True
+        finally:
+            temp_path.unlink(missing_ok=True)
+
+    def _normalize_entry(self, entry: Dict[str, object]) -> Optional[Dict[str, str]]:
+        result = entry.get("result")
+        if not isinstance(result, ProviderResult) or not result.ok:
+            return None
+        price = self._extract_price(result.data)
+        if price <= 0:
+            return None
+        fallback_date = entry.get("trade_date")
+        if not isinstance(fallback_date, date):
+            return None
+        trade_date = self._result_trade_date(result, fallback_date)
+        market = entry.get("market")
+        market_value = self._market_value(market)
+        normalized_kind = str(entry.get("price_kind") or "close").strip().lower()
+        sample_bucket = str(entry.get("sample_bucket") or "")
+        sampled_at = str(entry.get("sampled_at") or "")
+        raw = dict(result.raw) if isinstance(result.raw, dict) else {}
+        raw.update({
+            "provider_id": result.source,
+            "price_kind": normalized_kind,
+            "from_historical": False,
+            "sample_bucket": sample_bucket,
+            "sampled_at": sampled_at,
+        })
+        return {
+            "symbol": self._normalize_symbol(entry.get("symbol")),
+            "market": market_value,
+            "trade_date": trade_date.isoformat(),
+            "price_kind": normalized_kind,
+            "price": str(price),
+            "source": result.source,
+            "provider_id": result.source,
+            "sample_bucket": sample_bucket,
+            "sampled_at": sampled_at,
+            "raw_json": json.dumps(raw, ensure_ascii=False, default=str),
+            "warnings_json": json.dumps(result.warnings, ensure_ascii=False, default=str),
+            "updated_at": datetime.now().isoformat(timespec="seconds"),
+        }
+
+    def _ensure_loaded_locked(self, force: bool = False) -> None:
+        signature = self._current_signature()
+        if self._loaded and not force and signature == self._file_signature:
+            return
+        rows: List[Dict[str, str]] = []
+        if self.path.exists():
+            with self.path.open("r", encoding="utf-8-sig", newline="") as handle:
+                reader = csv.DictReader(handle)
+                for row in reader:
+                    rows.append({column: str(row.get(column) or "") for column in HISTORICAL_PRICE_COLUMNS})
+        self._rows = rows
+        self._file_signature = signature
+        self._loaded = True
+        self._rebuild_indexes_locked()
+
+    def _rebuild_indexes_locked(self) -> None:
+        close_index: Dict[Tuple[str, str], List[Dict[str, str]]] = {}
+        live_index: Dict[Tuple[str, str, str, str], Dict[str, str]] = {}
+        for row in self._rows:
+            symbol = self._normalize_symbol(row.get("symbol"))
+            market = str(row.get("market") or "")
+            if row.get("price_kind") == "close":
+                close_index.setdefault((symbol, market), []).append(row)
+            elif row.get("price_kind") == "live":
+                live_index[(symbol, market, str(row.get("trade_date") or ""), str(row.get("sample_bucket") or ""))] = row
+        for rows in close_index.values():
+            rows.sort(key=lambda row: str(row.get("trade_date") or ""))
+        self._close_index = close_index
+        self._live_index = live_index
+
+    def _current_signature(self) -> Optional[Tuple[int, int]]:
+        try:
+            stat = self.path.stat()
+            return stat.st_mtime_ns, stat.st_size
+        except FileNotFoundError:
+            return None
+
+    @classmethod
+    def _row_key(cls, row: Dict[str, str]) -> Tuple[str, str, str, str, str]:
+        return (
+            cls._normalize_symbol(row.get("symbol")),
+            str(row.get("market") or ""),
+            str(row.get("trade_date") or ""),
+            str(row.get("price_kind") or ""),
+            str(row.get("sample_bucket") or ""),
+        )
+
+    @staticmethod
+    def _result_trade_date(result: ProviderResult, fallback: date) -> date:
+        raw = result.raw if isinstance(result.raw, dict) else {}
+        for candidate in [raw.get("trade_date"), raw.get("date"), result.as_of]:
+            if isinstance(candidate, datetime):
+                return candidate.date()
+            if isinstance(candidate, date):
+                return candidate
+            value = str(candidate or "").strip()
+            if not value:
+                continue
+            try:
+                return date.fromisoformat(value[:10])
+            except ValueError:
+                continue
+        return fallback
 
     def _result_from_row(self, row: Dict[str, str], requested_as_of: date, *, from_historical: bool) -> ProviderResult:
         row_date = self._row_date(row)

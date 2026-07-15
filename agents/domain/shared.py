@@ -67,7 +67,7 @@ def _extract_history(
     """Return a chronological list of *field* values from line-items rows.
 
     In alpha_lite the rows are typically oldest-first; we reverse to make
-    index-0 the *most recent* period (which matches ai-hedge-fund conventions).
+    index-0 the most recent period.
     """
     values: List[float] = []
     for row in reversed(list(line_items_rows or [])):
