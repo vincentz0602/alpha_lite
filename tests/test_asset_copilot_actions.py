@@ -110,7 +110,49 @@ class AssetCopilotActionContractTests(unittest.TestCase):
         self.assertIn("利息", prompt)
         self.assertIn("今年的收益", prompt)
         self.assertIn("portfolio.get_change_attribution", prompt)
+        self.assertIn("portfolio.adjust_assets_batch", prompt)
+        self.assertIn("cost_price", prompt)
+        self.assertIn("valuation_price", prompt)
+        self.assertIn("holding.reconcile_position", prompt)
+        self.assertIn("股票归属", prompt)
+        self.assertIn("holding.record_fund_redemption", prompt)
+        self.assertIn("中银天添", prompt)
         self.assertNotIn("Thesis", prompt)
+
+    def test_portfolio_adjustment_batch_requires_structured_lists(self):
+        valid = validate_action(call("portfolio.adjust_assets_batch", {
+            "as_of": "2026-08-10", "source_asset_code": "DBS",
+            "positions": [{"asset_code": "PIMCO_GIS_INCOME"}],
+            "cash_balances": [{"account_code": "DBS_CASH_USD"}],
+        }), current_date=date(2026, 8, 10))
+        self.assertEqual(valid["tool_name"], "portfolio.adjust_assets_batch")
+        invalid = validate_action(call("portfolio.adjust_assets_batch", {
+            "as_of": "2026-08-10", "source_asset_code": "DBS",
+            "positions": [], "cash_balances": [],
+        }), current_date=date(2026, 8, 10))
+        self.assertEqual(invalid["tool_name"], "system.request_clarification")
+
+    def test_position_reconciliation_validates_total_quantity_and_cost_policy(self):
+        valid = validate_action(call("holding.reconcile_position", {
+            "as_of": "2026-08-10", "asset_code": "0700", "target_quantity": 1899,
+            "event_type": "vesting", "cost_price_spec": {"type": "latest_valuation"},
+        }), current_date=date(2026, 8, 10))
+        self.assertEqual(valid["tool_name"], "holding.reconcile_position")
+        invalid = validate_action(call("holding.reconcile_position", {
+            "as_of": "2026-08-10", "asset_code": "0700", "target_quantity": 0,
+            "event_type": "vesting", "cost_price_spec": {"type": "latest_valuation"},
+        }), current_date=date(2026, 8, 10))
+        self.assertEqual(invalid["tool_name"], "system.request_clarification")
+
+    def test_fund_redemption_requires_positive_quantity_and_nav(self):
+        valid = validate_action(call("holding.record_fund_redemption", {
+            "date": "2026-07-22", "asset_code": "ZY030203", "quantity": 230765.9, "nav": 1.042856,
+        }), current_date=date(2026, 8, 10))
+        self.assertEqual(valid["tool_name"], "holding.record_fund_redemption")
+        invalid = validate_action(call("holding.record_fund_redemption", {
+            "date": "2026-07-22", "asset_code": "ZY030203", "quantity": 0, "nav": 1.042856,
+        }), current_date=date(2026, 8, 10))
+        self.assertEqual(invalid["tool_name"], "system.request_clarification")
 
     def test_ytd_return_has_deterministic_offline_route(self):
         def unavailable_model(*_args):

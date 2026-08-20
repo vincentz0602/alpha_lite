@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from datetime import date
 from pathlib import Path
+from unittest.mock import patch
 
 from providers.contracts import Market, ProviderResult
 from storage.historical_prices import HistoricalPriceStore
@@ -61,6 +62,31 @@ class HistoricalPriceStoreTests(unittest.TestCase):
 
         self.assertEqual(first.latest_close("PDD", Market.US, date(2026, 5, 30)).data, 105.0)
         self.assertEqual(first.row_count(), 2)
+
+    def test_atomic_replace_retries_transient_onedrive_permission_error(self):
+        path = self.base / "historical_prices.csv"
+        store = HistoricalPriceStore(path)
+        original_replace = Path.replace
+        calls = []
+
+        def flaky_replace(source, target):
+            calls.append((source, target))
+            if len(calls) < 3:
+                error = PermissionError("temporarily locked")
+                error.winerror = 5
+                raise error
+            return original_replace(source, target)
+
+        with patch.object(Path, "replace", new=flaky_replace):
+            store.upsert_result(
+                "PDD", Market.US, date(2026, 5, 30), "close",
+                ProviderResult.success("fmp", 100, raw={"date": "2026-05-30"}),
+            )
+
+        self.assertEqual(len(calls), 3)
+        self.assertTrue(path.exists())
+        self.assertEqual(store.row_count(), 1)
+        self.assertFalse(list(self.base.glob("*.tmp")))
 
 
 class HistoricalFxStoreTests(unittest.TestCase):

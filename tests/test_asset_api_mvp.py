@@ -111,6 +111,132 @@ class AssetApiMvpTests(unittest.TestCase):
         self.assertEqual(trades[0]["notes"], "opened with note alias")
         self.assertEqual(trades[0]["source_type"], "manual_trade")
 
+    def test_portfolio_adjustment_batch_separates_cost_valuation_cash_and_dividend(self):
+        self.storage.save_valuations(__import__("pandas").DataFrame([{
+            "uid": "dbs", "date": "2026-08-10", "asset_code": "DBS", "asset_name": "DBS香港账户",
+            "asset_type": "固定收益理财", "layer": "第二层", "market": "场外理财/现金",
+            "currency": "USD", "quantity": 146772, "price": 1, "fx_rate": 7.2, "value_cny": 1056758.4,
+        }]))
+        draft_result = api._create_copilot_pending_draft("portfolio_adjustment", {
+            "as_of": "2026-08-10", "source_asset_code": "DBS", "archive_source": True,
+            "positions": [{
+                "asset_code": "PIMCO_GIS_INCOME", "asset_name": "PIMCO GIS Income Fund",
+                "asset_type": "基金", "layer": "第二层", "market": "场外基金", "currency": "USD",
+                "quantity": 11714.569, "cost_price": 10.24, "valuation_price": 9.9,
+            }],
+            "cash_balances": [
+                {"account_code": "DBS_CASH_USD", "account_name": "DBS投资现金 USD", "layer": "第一层", "currency": "USD", "amount": 20608, "mode": "set"},
+                {"account_code": "DBS_CASH_HKD", "account_name": "DBS投资现金 HKD", "layer": "第一层", "currency": "HKD", "amount": 25093, "mode": "set"},
+            ],
+            "dividends": [{
+                "date": "2026-07-30", "asset_code": "PIMCO_GIS_INCOME",
+                "asset_name": "PIMCO GIS Income Fund", "currency": "USD", "gross_amount": 608, "tax": 0,
+            }],
+        })
+        command = draft_result["command"]
+        self.assertTrue(command["preview"]["can_execute"])
+        self.assertAlmostEqual(command["preview"]["positions"][0]["cost_local"], 119957.18656)
+        confirmed = api.confirm_natural_language_command(command["command_id"], api.CommandConfirmRequest(expected_version=1))
+        self.assertFalse(confirmed["idempotent"])
+
+        assets = {row["asset_code"]: row for row in api.get_assets()}
+        self.assertNotIn("DBS", assets)
+        self.assertEqual(assets["PIMCO_GIS_INCOME"]["layer"], "第二层")
+        self.assertEqual(float(assets["PIMCO_GIS_INCOME"]["price"]), 9.9)
+        self.assertEqual(float(assets["DBS_CASH_USD"]["quantity"]), 20608)
+        self.assertEqual(float(assets["DBS_CASH_HKD"]["quantity"]), 25093)
+        trades = api.get_trades("PIMCO_GIS_INCOME")
+        self.assertEqual(float(trades[0]["price"]), 10.24)
+        dividends = api.get_dividends(asset_code="PIMCO_GIS_INCOME")
+        self.assertEqual(len(dividends), 1)
+        self.assertEqual(float(dividends[0]["gross_local"]), 608)
+        self.assertEqual(float(dividends[0]["tax_local"]), 0)
+
+    def test_stock_vesting_reconciles_to_total_quantity_at_latest_valuation_cost(self):
+        api.add_trade(api.TradeEntry(
+            trade_date="2026-05-17", asset_code="0700", asset_name="腾讯控股",
+            market="港股", currency="HKD", side="BUY", quantity=1518, price=456.4,
+        ))
+        self.storage.save_valuations(__import__("pandas").DataFrame([{
+            "uid": "tencent", "date": "2026-08-10", "asset_code": "0700", "asset_name": "腾讯控股",
+            "asset_type": "单只股票 (Stock)", "layer": "第三层", "market": "港股", "currency": "HKD",
+            "quantity": 1518, "price": 479.20001, "fx_rate": 0.86029, "value_cny": 625796.98,
+        }]))
+        created = api._create_copilot_pending_draft("position_reconciliation", {
+            "as_of": "2026-08-10", "asset_code": "腾讯股票", "target_quantity": 1899,
+            "event_type": "vesting", "cost_price_spec": {"type": "latest_valuation"},
+        })
+        command = created["command"]
+        self.assertTrue(command["preview"]["can_execute"])
+        self.assertEqual(command["draft"]["asset_code"], "0700")
+        self.assertEqual(command["preview"]["layer"], "第三层")
+        self.assertEqual(command["preview"]["delta_quantity"], 381)
+        self.assertEqual(command["preview"]["cost_price"], 479.20001)
+        api.confirm_natural_language_command(command["command_id"], api.CommandConfirmRequest(expected_version=1))
+
+        asset = next(row for row in api.get_assets() if api._asset_code_matches(row["asset_code"], "0700"))
+        self.assertEqual(float(asset["quantity"]), 1899)
+        self.assertEqual(asset["layer"], "第三层")
+        trade_rows = self.storage._read_csv_safe(self.storage.trades_path, api._trade_columns()).fillna("").to_dict(orient="records")
+        vesting = next(row for row in trade_rows if row["source_type"] == "stock_vesting")
+        self.assertEqual(float(vesting["quantity"]), 381)
+        self.assertEqual(float(vesting["price"]), 479.20001)
+
+    def test_balance_reconciliation_builds_baseline_before_delta_sync(self):
+        self.storage.save_valuations(__import__("pandas").DataFrame([{
+            "uid": "cash", "date": "2026-08-10", "asset_code": "CASH_TEST",
+            "asset_name": "Cash", "asset_type": "Cash", "layer": "绗竴灞?",
+            "market": "Cash", "currency": "CNY", "quantity": 100, "price": 1,
+            "fx_rate": 1, "value_cny": 100,
+        }]))
+        created = api._create_copilot_pending_draft("position_reconciliation", {
+            "as_of": "2026-08-11", "asset_code": "CASH_TEST", "target_quantity": 150,
+            "event_type": "position_correction", "cost_price_spec": {"type": "latest_valuation"},
+        })
+        command = created["command"]
+        self.assertTrue(command["preview"]["baseline_required"])
+        api.confirm_natural_language_command(command["command_id"], api.CommandConfirmRequest(expected_version=1))
+
+        api._sync_assets_from_trade_positions({"CASH_TEST"})
+        asset = next(row for row in api.get_assets() if row["asset_code"] == "CASH_TEST")
+        self.assertEqual(float(asset["quantity"]), 150)
+        trades = api.get_trades("CASH_TEST")
+        self.assertEqual({row["side"] for row in trades}, {"RESET", "BUY"})
+        self.assertEqual(float(next(row for row in trades if row["side"] == "RESET")["quantity"]), 100)
+
+    def test_fund_redemption_builds_baseline_and_corrects_later_valuations(self):
+        rows = []
+        for day in ["2026-07-15", "2026-07-31", "2026-08-10"]:
+            rows.append({
+                "uid": "fund", "date": day, "asset_code": "ZY030203", "asset_name": "中银天添-FOF",
+                "asset_type": "固定收益理财", "layer": "第二层", "market": "场外理财/现金",
+                "currency": "CNY", "quantity": 769219.67, "price": 1.0423, "fx_rate": 1,
+                "value_cny": round(769219.67 * 1.0423, 2),
+            })
+        self.storage.save_valuations(__import__("pandas").DataFrame(rows))
+        created = api._create_copilot_pending_draft("fund_redemption", {
+            "date": "2026-07-22", "asset_code": "中银天添", "quantity": 230765.9, "nav": 1.042856,
+        })
+        command = created["command"]
+        self.assertTrue(command["preview"]["can_execute"])
+        self.assertTrue(command["preview"]["baseline_required"])
+        self.assertEqual(command["draft"]["asset_code"], "ZY030203")
+        self.assertAlmostEqual(command["preview"]["remaining_quantity"], 538453.77)
+        api.confirm_natural_language_command(command["command_id"], api.CommandConfirmRequest(expected_version=1))
+
+        trades = self.storage._read_csv_safe(self.storage.trades_path, api._trade_columns()).fillna("")
+        self.assertEqual(set(trades["side"]), {"RESET", "SELL"})
+        sell = trades[trades["side"] == "SELL"].iloc[0]
+        self.assertEqual(float(sell["quantity"]), 230765.9)
+        self.assertEqual(float(sell["price"]), 1.042856)
+        valuations = self.storage._read_csv_safe(self.storage.valuations_path, [])
+        corrected = valuations[
+            valuations["asset_code"].astype(str).eq("ZY030203")
+            & (valuations["date"].astype(str) >= "2026-07-22")
+        ]
+        self.assertTrue((corrected["quantity"].astype(float) == 538453.77).all())
+        self.assertIn("2026-07-22", set(corrected["date"].astype(str)))
+
     def test_natural_language_trade_requires_confirmation_and_is_idempotent(self):
         parsed = api.parse_natural_language_command(api.NaturalLanguageCommandRequest(
             text="今天以86.5美元买入10股PDD，佣金1美元，理由：恢复目标仓位"
@@ -383,6 +509,61 @@ class AssetApiMvpTests(unittest.TestCase):
         self.assertEqual(by_layer["第三层"]["value_cny"], 300)
         self.assertEqual(sum(row["allocation_pct"] for row in by_layer.values()), 100)
 
+    def test_portfolio_timeseries_uses_canonical_valuation_snapshots(self):
+        self.storage.save_valuations(api.pd.DataFrame([
+            {"uid": "pdd", "date": "2026-08-13", "asset_code": "PDD", "asset_name": "PDD", "asset_type": "Stock", "layer": "第三层", "market": "美股", "currency": "USD", "quantity": 100, "price": 80, "fx_rate": 7, "value_cny": 56000},
+            {"uid": "cash", "date": "2026-08-13", "asset_code": "CASH", "asset_name": "Cash", "asset_type": "Cash", "layer": "第一层", "market": "现金", "currency": "CNY", "quantity": 44000, "price": 1, "fx_rate": 1, "value_cny": 44000},
+            {"uid": "pdd", "date": "2026-08-16", "asset_code": "PDD", "asset_name": "PDD", "asset_type": "Stock", "layer": "第三层", "market": "美股", "currency": "USD", "quantity": 100, "price": 90, "fx_rate": 7, "value_cny": 63000},
+            {"uid": "cash", "date": "2026-08-16", "asset_code": "CASH", "asset_name": "Cash", "asset_type": "Cash", "layer": "第一层", "market": "现金", "currency": "CNY", "quantity": 44000, "price": 1, "fx_rate": 1, "value_cny": 44000},
+        ]))
+        self.storage._append_csv_safe(self.storage.trades_path, api.pd.DataFrame([{
+            "uid": "bad-bootstrap", "date": "2026-08-10", "asset_code": "PDD", "asset_name": "PDD",
+            "market": "美股", "currency": "USD", "side": "BUY", "quantity": 999, "price": 80,
+            "fee": 0, "tax": 0, "fx_rate": 7, "net_local": 79920,
+        }]), unique_cols=["uid"])
+
+        rows = api.get_portfolio_timeseries(freq="monthly")
+        latest = rows[-1]
+        holdings = {row["asset_code"]: row for row in latest["holdings"]}
+
+        self.assertEqual(latest["total_value_cny"], 107000)
+        self.assertEqual(holdings["PDD"]["quantity"], 100)
+        self.assertEqual(latest["source"], "valuations_canonical")
+        self.assertEqual(api.get_asset_snapshot_summary()["total_asset_cny"], latest["total_value_cny"])
+
+        reconciliation = api.get_portfolio_reconciliation()
+        self.assertEqual(reconciliation["status"], "NEEDS_REVIEW")
+        pdd = next(row for row in reconciliation["canonical_overrides"] if row["asset_code"] == "PDD")
+        self.assertEqual(pdd["canonical_quantity"], 100)
+        self.assertEqual(pdd["trade_replay_quantity"], 999)
+        self.assertEqual(pdd["status"], "CANONICAL_AUTHORITATIVE")
+
+    def test_new_trade_applies_delta_to_canonical_position_without_replaying_bad_history(self):
+        self.storage.save_valuations(api.pd.DataFrame([{
+            "uid": "pdd", "date": "2026-08-13", "asset_code": "PDD", "asset_name": "PDD",
+            "asset_type": "Stock", "layer": "第三层", "market": "美股", "currency": "USD",
+            "quantity": 100, "price": 80, "fx_rate": 7, "value_cny": 56000,
+        }]))
+        self.storage._append_csv_safe(self.storage.trades_path, api.pd.DataFrame([{
+            "uid": "bad-history", "date": "2026-05-01", "asset_code": "PDD", "asset_name": "PDD",
+            "market": "美股", "currency": "USD", "side": "BUY", "quantity": 999, "price": 80,
+            "fee": 0, "tax": 0, "fx_rate": 7, "net_local": 79920,
+        }]), unique_cols=["uid"])
+
+        api.add_trade(api.TradeEntry(
+            trade_date="2026-08-16", asset_code="PDD", asset_name="PDD", market="美股",
+            currency="USD", side="BUY", quantity=10, price=82,
+        ))
+        after_buy = next(row for row in api.get_assets() if row["asset_code"] == "PDD")
+        self.assertEqual(float(after_buy["quantity"]), 110)
+
+        api.add_trade(api.TradeEntry(
+            trade_date="2026-08-16", asset_code="PDD", asset_name="PDD", market="美股",
+            currency="USD", side="SELL", quantity=20, price=83,
+        ))
+        after_sell = next(row for row in api.get_assets() if row["asset_code"] == "PDD")
+        self.assertEqual(float(after_sell["quantity"]), 90)
+
     def test_parser_info_exposes_prompt_and_non_reasoning_model(self):
         info = api.get_command_parser_info()
 
@@ -595,8 +776,14 @@ class AssetApiMvpTests(unittest.TestCase):
             price=120,
         ))
 
+        self.assertFalse(any(row["asset_code"] == "PDD" for row in api.get_assets()))
+        self.assertFalse(any(row["asset_code"] == "PDD" for row in api.get_trade_position_summary()))
+        self.assertFalse(any(row["asset_code"] == "PDD" for row in api.get_asset_performance()["assets"]))
+        self.assertEqual(len(api.get_trades("PDD")), 2)
+
         all_assets = api.get_assets(include_hidden=True)
         pdd_asset = next(row for row in all_assets if row["asset_code"] == "PDD")
+        self.assertEqual(pdd_asset["visibility"], "ARCHIVED")
         result = api.delete_asset(str(pdd_asset["uid"]))
 
         self.assertEqual(result["status"], "success")
@@ -609,6 +796,138 @@ class AssetApiMvpTests(unittest.TestCase):
         self.assertEqual(archived_row["visibility_reason"], "hidden from current assets")
         trades = api.get_trades("PDD")
         self.assertEqual(len(trades), 2)
+
+    def test_zero_quantity_non_trade_asset_is_hidden_from_current_views(self):
+        self.storage.save_valuations(__import__("pandas").DataFrame([{
+            "uid": "closed-fund", "date": "2026-08-11", "asset_code": "CLOSED_FUND",
+            "asset_name": "Closed Fund", "asset_type": "Fund", "layer": "绗簩灞?",
+            "market": "OTC", "currency": "CNY", "quantity": 0, "price": 1.05,
+            "fx_rate": 1, "value_cny": 0,
+        }]))
+
+        self.assertFalse(any(row["asset_code"] == "CLOSED_FUND" for row in api.get_assets()))
+        archived_view = api.get_assets(include_hidden=True)
+        self.assertTrue(any(row["asset_code"] == "CLOSED_FUND" for row in archived_view))
+
+    def test_asset_performance_reports_coverage_and_uses_canonical_stock_quantity(self):
+        self.storage.save_valuations(__import__("pandas").DataFrame([
+            {
+                "uid": "covered", "date": "2026-08-11", "asset_code": "COVERED",
+                "asset_name": "Covered", "asset_type": "Stock", "layer": "第三层",
+                "market": "A股", "currency": "CNY", "quantity": 10, "price": 10,
+                "fx_rate": 1, "value_cny": 100,
+            },
+            {
+                "uid": "missing", "date": "2026-08-11", "asset_code": "MISSING",
+                "asset_name": "Missing cost", "asset_type": "Fund", "layer": "第二层",
+                "market": "场外基金", "currency": "CNY", "quantity": 20, "price": 10,
+                "fx_rate": 1, "value_cny": 200,
+            },
+            {
+                "uid": "mismatch", "date": "2026-08-11", "asset_code": "MISMATCH",
+                "asset_name": "Mismatch", "asset_type": "Fund", "layer": "第二层",
+                "market": "场外基金", "currency": "CNY", "quantity": 30, "price": 10,
+                "fx_rate": 1, "value_cny": 300,
+            },
+            {
+                "uid": "stock-sync", "date": "2026-08-11", "asset_code": "STOCK_SYNC",
+                "asset_name": "Canonical stock", "asset_type": "Stock", "layer": "第三层",
+                "market": "A股", "currency": "CNY", "quantity": 40, "price": 10,
+                "fx_rate": 1, "value_cny": 400,
+            },
+        ]))
+        self.storage._append_csv_safe(self.storage.trades_path, __import__("pandas").DataFrame([
+            {
+                "uid": "covered-buy", "date": "2026-08-01", "asset_code": "COVERED",
+                "asset_name": "Covered", "market": "A股", "currency": "CNY", "side": "BUY",
+                "quantity": 10, "price": 9, "fee": 0, "tax": 0, "fx_rate": 1, "net_local": 90,
+            },
+            {
+                "uid": "mismatch-buy", "date": "2026-08-01", "asset_code": "MISMATCH",
+                "asset_name": "Mismatch", "market": "A股", "currency": "CNY", "side": "BUY",
+                "quantity": 25, "price": 9, "fee": 0, "tax": 0, "fx_rate": 1, "net_local": 225,
+            },
+            {
+                "uid": "stock-sync-buy", "date": "2026-08-01", "asset_code": "STOCK_SYNC",
+                "asset_name": "Canonical stock", "market": "A股", "currency": "CNY", "side": "BUY",
+                "quantity": 35, "price": 8, "fee": 0, "tax": 0, "fx_rate": 1, "net_local": 280,
+            },
+        ]), unique_cols=["uid"])
+
+        performance = api.get_asset_performance()
+        summary = performance["summary"]
+        stock = next(row for row in performance["assets"] if row["asset_code"] == "STOCK_SYNC")
+
+        self.assertEqual(summary["open_asset_count"], 4)
+        self.assertEqual(summary["covered_asset_count"], 2)
+        self.assertEqual(summary["missing_cost_asset_count"], 1)
+        self.assertEqual(summary["position_mismatch_asset_count"], 1)
+        self.assertEqual(summary["canonical_quantity_asset_count"], 1)
+        self.assertEqual(summary["market_value_cny"], 1000)
+        self.assertEqual(summary["covered_market_value_cny"], 500)
+        self.assertEqual(summary["market_value_coverage_pct"], 50)
+        self.assertEqual(stock["position_qty"], 40)
+        self.assertEqual(stock["trade_replay_quantity"], 35)
+        self.assertEqual(stock["avg_cost_local"], 8)
+        self.assertEqual(stock["position_cost_cny"], 320)
+        self.assertEqual(stock["unrealized_pnl_cny"], 80)
+        self.assertTrue(stock["quantity_reconciled_to_canonical"])
+
+    def test_broker_cost_reset_anchors_current_stock_cost(self):
+        self.storage.save_valuations(__import__("pandas").DataFrame([{
+            "uid": "pdd", "date": "2026-08-21", "asset_code": "PDD",
+            "asset_name": "PDD", "asset_type": "Stock", "layer": "第三层",
+            "market": "美股", "currency": "USD", "quantity": 8, "price": 110,
+            "fx_rate": 7, "value_cny": 6160,
+        }]))
+        self.storage._append_csv_safe(self.storage.trades_path, __import__("pandas").DataFrame([
+            {
+                "uid": "historical-buy", "date": "2026-08-01", "asset_code": "PDD",
+                "asset_name": "PDD", "market": "美股", "currency": "USD", "side": "BUY",
+                "quantity": 20, "price": 80, "fee": 0, "tax": 0, "fx_rate": 7,
+                "gross_local": 1600, "net_local": 1600, "source_type": "manual_trade",
+            },
+            {
+                "uid": "historical-sell", "date": "2026-08-10", "asset_code": "PDD",
+                "asset_name": "PDD", "market": "美股", "currency": "USD", "side": "SELL",
+                "quantity": 5, "price": 120, "fee": 0, "tax": 0, "fx_rate": 7,
+                "gross_local": 600, "net_local": 600, "source_type": "manual_trade",
+            },
+            {
+                "uid": "broker-reset", "date": "2026-08-21", "asset_code": "PDD",
+                "asset_name": "PDD", "market": "美股", "currency": "USD", "side": "RESET",
+                "quantity": 10, "price": 101.25, "fee": 0, "tax": 0, "fx_rate": 7,
+                "gross_local": 1012.5, "net_local": 1012.5,
+                "source_type": "broker_cost_reconciliation",
+            },
+            {
+                "uid": "post-baseline-sell", "date": "2026-08-22", "asset_code": "PDD",
+                "asset_name": "PDD", "market": "美股", "currency": "USD", "side": "SELL",
+                "quantity": 2, "price": 120, "fee": 0, "tax": 0, "fx_rate": 7,
+                "gross_local": 240, "net_local": 240, "source_type": "manual_trade",
+            },
+        ]), unique_cols=["uid"])
+
+        with patch.object(api, "_latest_asset_price", return_value=120):
+            performance = api.get_asset_performance()
+        pdd = next(row for row in performance["assets"] if row["asset_code"] == "PDD")
+
+        self.assertEqual(pdd["position_qty"], 8)
+        self.assertEqual(pdd["avg_cost_local"], 101.25)
+        self.assertEqual(pdd["position_cost_cny"], 5670)
+        self.assertEqual(pdd["unrealized_pnl_cny"], 490)
+        self.assertEqual(pdd["realized_pnl_cny"], 262.5)
+        self.assertEqual(pdd["total_pnl_cny"], 752.5)
+        self.assertEqual(pdd["cost_source"], "BROKER_FIXED_BASELINE")
+        self.assertEqual(pdd["realized_pnl_status"], "UNCALIBRATED_BEFORE_BASELINE")
+        self.assertEqual(pdd["uncalibrated_sell_count"], 1)
+        self.assertFalse(any(row["uid"] == "historical-sell" for row in performance["sell_events"]))
+        sell = next(row for row in performance["sell_events"] if row["uid"] == "post-baseline-sell")
+        self.assertEqual(sell["avg_cost_local"], 101.25)
+        self.assertEqual(sell["realized_pnl_local"], 37.5)
+        self.assertEqual(performance["summary"]["broker_cost_asset_count"], 1)
+        self.assertEqual(performance["summary"]["uncalibrated_realized_asset_count"], 1)
+        self.assertEqual(performance["summary"]["uncalibrated_sell_count"], 1)
 
     def test_provider_cache_keeps_market_quotes_in_memory_and_persists_non_market_data(self):
         previous_close_key = (
@@ -697,6 +1016,23 @@ class AssetApiMvpTests(unittest.TestCase):
         self.assertEqual(progress["percent"], 100.0)
         self.assertTrue(self.storage.historical_prices_path.exists())
         self.assertIn("PDD", self.storage.historical_prices_path.read_text(encoding="utf-8"))
+
+    def test_historical_build_records_write_error_without_crashing_thread(self):
+        api.add_or_update_asset(api.AssetEntry(
+            layer="第三层", asset_type="单只股票 (Stock)", asset_code="PDD", asset_name="PDD",
+            market="美股", currency="USD", quantity=1, price=100, fx_rate=7.2, record_date="2026-05-30",
+        ))
+        api.registry.get_latest_price = lambda *args, **kwargs: ProviderResult.success(
+            "fmp", 101.5, as_of=date.today(), raw={"date": date.today().isoformat()},
+        )
+
+        with patch.object(api.HistoricalPriceStore, "upsert_result", side_effect=PermissionError("OneDrive busy")):
+            api._build_historical_prices_for_manager(self.storage)
+
+        progress = api._historical_price_store.progress.to_dict()
+        self.assertEqual(progress["completed_items"], 1)
+        self.assertEqual(progress["failed_items"], 1)
+        self.assertIn("OneDrive busy", progress["last_error"])
 
     def test_provider_price_bars_reads_local_first(self):
         self.storage.save_provider_prices_us([
@@ -1475,17 +1811,11 @@ class AssetApiMvpTests(unittest.TestCase):
         self.assertTrue(results["PDD"].raw["from_historical"])
         self.assertEqual(calls, [])
 
-    def test_portfolio_timeseries_never_calls_provider_for_missing_close(self):
-        api.add_trade(api.TradeEntry(
-            trade_date="2026-05-30",
-            asset_code="600000",
-            asset_name="本地回放测试",
-            market="A股",
-            currency="CNY",
-            side="BUY",
-            quantity=10,
-            price=10,
-        ))
+    def test_portfolio_timeseries_never_calls_provider_for_snapshot_prices(self):
+        self.storage.save_valuations(api.pd.DataFrame([
+            {"uid": "local", "date": "2026-05-30", "asset_code": "600000", "asset_name": "本地快照测试", "asset_type": "Stock", "layer": "第三层", "market": "A股", "currency": "CNY", "quantity": 10, "price": 10, "fx_rate": 1, "value_cny": 100},
+            {"uid": "local", "date": "2026-06-01", "asset_code": "600000", "asset_name": "本地快照测试", "asset_type": "Stock", "layer": "第三层", "market": "A股", "currency": "CNY", "quantity": 10, "price": 11, "fx_rate": 1, "value_cny": 110},
+        ]))
         calls = []
 
         def fake_fetch(request, allowed_provider_ids=None):
@@ -1493,11 +1823,54 @@ class AssetApiMvpTests(unittest.TestCase):
             return ProviderResult.failure("registry", "network must not be used by timeseries")
 
         api.registry.fetch = fake_fetch
-        rows = api.get_portfolio_timeseries("2026-05-30", "2026-06-01", "daily")
+        rows = api.get_portfolio_timeseries("2026-05-30", "2026-06-01", "monthly")
 
-        self.assertEqual(len(rows), 3)
+        self.assertEqual(len(rows), 2)
         self.assertEqual(calls, [])
-        self.assertEqual(rows[-1]["holdings"][0]["price_source"], "trade")
+        self.assertEqual(rows[-1]["holdings"][0]["price_source"], "valuation_snapshot")
+        self.assertEqual(rows[-1]["total_value_cny"], 110)
+
+    def test_portfolio_timeseries_resamples_before_calculating_period_change(self):
+        self.storage.save_valuations(api.pd.DataFrame([
+            {"uid": "local", "date": "2026-05-31", "asset_code": "600000", "asset_name": "月度聚合测试", "asset_type": "Stock", "layer": "第三层", "market": "A股", "currency": "CNY", "quantity": 10, "price": 10, "fx_rate": 1, "value_cny": 100},
+            {"uid": "local", "date": "2026-06-01", "asset_code": "600000", "asset_name": "月度聚合测试", "asset_type": "Stock", "layer": "第三层", "market": "A股", "currency": "CNY", "quantity": 10, "price": 11, "fx_rate": 1, "value_cny": 110},
+            {"uid": "local", "date": "2026-06-15", "asset_code": "600000", "asset_name": "月度聚合测试", "asset_type": "Stock", "layer": "第三层", "market": "A股", "currency": "CNY", "quantity": 10, "price": 15, "fx_rate": 1, "value_cny": 150},
+        ]))
+
+        rows = api.get_portfolio_timeseries(freq="monthly")
+
+        self.assertEqual([(row["date"], row["total_value_cny"]) for row in rows], [
+            ("2026-05-31", 100),
+            ("2026-06-15", 150),
+        ])
+        self.assertEqual(rows[-1]["change_cny"], 50)
+
+    def test_portfolio_timeseries_rejects_daily_frequency(self):
+        with self.assertRaises(api.HTTPException) as context:
+            api.get_portfolio_timeseries(freq="daily")
+
+        self.assertEqual(context.exception.status_code, 400)
+
+    def test_portfolio_timeseries_merges_restored_history_from_may_first(self):
+        api.pd.DataFrame([
+            {"date": "2026-04-30", "total_value_cny": 90000, "asset_count": 10, "coverage_pct": 100, "source": "backup"},
+            {"date": "2026-05-30", "total_value_cny": 100000, "asset_count": 12, "coverage_pct": 100, "source": "backup"},
+            {"date": "2026-06-30", "total_value_cny": 110000, "asset_count": 12, "coverage_pct": 100, "source": "backup"},
+        ]).to_csv(Path(self.storage.base_dir) / "portfolio_history.csv", index=False)
+        self.storage.save_valuations(api.pd.DataFrame([{
+            "uid": "cash", "date": "2026-08-19", "asset_code": "CASH", "asset_name": "Cash",
+            "asset_type": "Cash", "layer": "第一层", "market": "现金", "currency": "CNY",
+            "quantity": 120000, "price": 1, "fx_rate": 1, "value_cny": 120000,
+        }]))
+
+        rows = api.get_portfolio_timeseries(freq="monthly")
+
+        self.assertEqual([(row["date"], row["total_value_cny"]) for row in rows], [
+            ("2026-05-30", 100000),
+            ("2026-06-30", 110000),
+            ("2026-08-19", 120000),
+        ])
+        self.assertEqual(rows[1]["change_cny"], 10000)
 
     def test_live_price_uses_memory_ttl_without_persisting_provider_cache(self):
         calls = []

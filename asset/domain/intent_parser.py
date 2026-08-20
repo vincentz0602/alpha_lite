@@ -10,6 +10,10 @@ import re
 
 from domain.flow_registry import flow_config, public_flow_registry
 from domain.tool_registry import public_tool_registry, recent_range
+from domain.security_lookup import resolve_security_clarification
+
+
+DEEPSEEK_COMMAND_MAX_TOKENS = 8192
 
 
 INTENT_ASSET_ADJUSTMENT = "asset_adjustment"
@@ -167,6 +171,19 @@ def build_action_generator_prompt() -> str:
 - “今年的收益”“本年收益”这类未限定收益类型的请求，调用 portfolio.get_change_attribution，start 为当年 01-01，end 为 current_date；不要退化为收入流水汇总。
 - 只有用户明确询问“卖出收益、分红、利息、被动收入”等已记录收入时，才调用 income.get_summary。
 - 模拟只能调用 simulation.*；“执行上一条模拟”只能调用 trade.create_draft，不能直接 command.confirm。
+- “买入了、卖出了、已成交、已清仓”等明确过去时表示交易已经发生，必须调用 trade.create_draft；即使同一句还要求“分析一下操作”，也不得改成 simulation.*。卖出价/成交价是每股价格，不是 expected_proceeds；“卖出所有/全部”使用 quantity="ALL"，由工具读取当前持仓数量。
+- 卖出所得仍留在股票账户只表示没有发生组合外部出金，不得因此调用 cashflow.record_external；卖出现金变化由交易草稿自身体现。
+- 当用户要求把一个汇总资产拆分为一个或多个持仓、不同币种的最终现金余额，并可能同时补记历史分红时，必须只调用一次 portfolio.adjust_assets_batch；不要分别创建多张互相独立的草稿。
+- “股票归属、RSU归属、行权到账、股份转入、更新到目前一共N股”是现有持仓总数对账，必须调用 holding.reconcile_position，target_quantity 是更新后的绝对总数，不是本次增量；不得调用 portfolio.adjust_assets_batch 或把总数当作新增买入数量。
+- 股票归属不改变资产原有层级、市场和币种，这些字段由工具读取现有持仓；模型不得自行改层级。用户说“按照当天成本价”或未另给归属价格时，cost_price_spec={{"type":"latest_valuation"}}。
+- 当前组合中的“腾讯股票”指港股腾讯控股0700；“腾讯音乐”才是美股TME。示例：腾讯股票归属，更新到目前一共1899股 → holding.reconcile_position，as_of=current_date，asset_code=0700，target_quantity=1899，event_type=vesting，cost_price_spec={{"type":"latest_valuation"}}。
+- 用户以确定语气说明基金已经“卖出、赎回”若干份，并提供成交净值和操作日期时，这是已发生的基金赎回，必须调用 holding.record_fund_redemption，不得调用 simulation.trade。quantity 是卖出份额，nav 是成交净值，date 必须保留原日期。
+- 当前组合中的“中银天添”指 ZY030203（中银天添-FOF）。示例：中银天添卖出230765.9份，对应净值是1.042856，操作日期是2026年7月22日 → holding.record_fund_redemption，date=2026-07-22，asset_code=ZY030203，quantity=230765.9，nav=1.042856。
+- 成本价写入 position.cost_price，参考价或当前估值价写入 position.valuation_price，不得混用。
+- “最终现金余额”写入 cash_balances，并使用 mode=set；只有明确表达组合外部入金或出金时才调用 cashflow.record_external。
+- positions 中必须保留用户明确给出的 asset_type、layer、market、currency、quantity、cost_price 和 valuation_price；cash_balances 中必须保留 account_code、account_name、layer、currency、amount 和 mode。
+- 用户只给月日时，使用 current_date 的年份并输出标准 YYYY-MM-DD；例如 current_date=2026-08-10 时“7月30日”为2026-07-30。
+- portfolio.adjust_assets_batch 示例（current_date=2026-08-10）：把DBS拆成第二层PIMCO基金11714.569份、成本价10.24美元、参考价9.9美元，另设第一层DBS现金USD 20608和HKD 25093，并补记7月30日税前分红608美元且税为0 → as_of=2026-08-10，source_asset_code=DBS，positions=[{{"asset_code":"PIMCO_GIS_INCOME","asset_name":"PIMCO GIS Income Fund","asset_type":"基金","layer":"第二层","market":"场外基金","currency":"USD","quantity":11714.569,"cost_price":10.24,"valuation_price":9.9}}]，cash_balances=[{{"account_code":"DBS_CASH_USD","account_name":"DBS投资现金 USD","layer":"第一层","currency":"USD","amount":20608,"mode":"set"}},{{"account_code":"DBS_CASH_HKD","account_name":"DBS投资现金 HKD","layer":"第一层","currency":"HKD","amount":25093,"mode":"set"}}]，dividends=[{{"date":"2026-07-30","asset_code":"PIMCO_GIS_INCOME","asset_name":"PIMCO GIS Income Fund","currency":"USD","gross_amount":608,"tax":0}}]，archive_source=true。
 - 所有数字由工具计算；你只提取用户明确提供的参数。
 - decision_trace 只保留简短可审计依据，不输出隐藏思考链或逐步内心推理。
 """.strip()
@@ -190,8 +207,9 @@ def recognize_actions(
             f"current_date: {today.isoformat()}\nrecent_start: {start}\nrecent_end: {end}\nuser_text: {original}",
         )
         payload = payload if isinstance(payload, dict) else {}
+        payload = resolve_security_clarification(original, payload, current_date=today)
         actions = payload.get("actions") if isinstance(payload.get("actions"), list) else []
-        return {
+        normalized = {
             "flow": str(payload.get("flow") or ""),
             "flow_risk": str(payload.get("flow_risk") or ""),
             "actions": [item for item in actions if isinstance(item, dict)],
@@ -199,6 +217,9 @@ def recognize_actions(
             "parser": "deepseek_action_generator",
             "debug": {"resolved_prompt": prompt, "model_output": payload},
         }
+        if isinstance(payload.get("security_lookup"), dict):
+            normalized["security_lookup"] = payload["security_lookup"]
+        return normalized
     except Exception as error:
         fallback = _action_rule_fallback(original, today)
         fallback["parser"] = "deterministic_action_fallback"
@@ -256,7 +277,7 @@ def _call_deepseek(system_prompt: str, user_message: str) -> Dict[str, Any]:
         system_prompt=system_prompt,
         user_message=user_message,
         temperature=0.0,
-        max_tokens=4096,
+        max_tokens=DEEPSEEK_COMMAND_MAX_TOKENS,
     )
 
 

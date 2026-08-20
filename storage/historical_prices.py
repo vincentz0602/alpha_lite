@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from providers.contracts import Market, ProviderResult
+from storage.atomic_io import replace_with_retry
 
 
 HISTORICAL_PRICE_COLUMNS = [
@@ -35,6 +36,7 @@ class HistoricalPriceProgress:
     current_market: str = ""
     started_at: str = ""
     updated_at: str = ""
+    last_error: str = ""
 
     @property
     def percent(self) -> float:
@@ -51,6 +53,7 @@ class HistoricalPriceProgress:
             "current_market": self.current_market,
             "started_at": self.started_at,
             "updated_at": self.updated_at,
+            "last_error": self.last_error,
             "percent": self.percent,
         }
 
@@ -153,13 +156,14 @@ class HistoricalPriceStore:
         now = datetime.now().isoformat(timespec="seconds")
         self.progress = HistoricalPriceProgress(total_items=max(int(total_items), 0), started_at=now, updated_at=now)
 
-    def advance_progress(self, *, symbol: str = "", market: str = "", failed: bool = False) -> None:
+    def advance_progress(self, *, symbol: str = "", market: str = "", failed: bool = False, error: str = "") -> None:
         self.progress.completed_items += 1
         if failed:
             self.progress.failed_items += 1
         self.progress.current_symbol = symbol
         self.progress.current_market = market
         self.progress.updated_at = datetime.now().isoformat(timespec="seconds")
+        self.progress.last_error = str(error or "")
 
     def _read_rows(self) -> List[Dict[str, str]]:
         with self._lock:
@@ -181,7 +185,7 @@ class HistoricalPriceStore:
                 writer.writeheader()
                 for row in rows:
                     writer.writerow({column: row.get(column, "") for column in HISTORICAL_PRICE_COLUMNS})
-            temp_path.replace(self.path)
+            replace_with_retry(temp_path, self.path)
             self._file_signature = self._current_signature()
             self._loaded = True
         finally:

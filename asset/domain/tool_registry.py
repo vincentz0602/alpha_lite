@@ -113,6 +113,30 @@ TOOL_REGISTRY: Dict[str, ToolSpec] = {
         "cashflow.record_external", "创建外部入金或出金草稿", "write_draft",
         ["date", "cashflow_type", "amount", "currency"], ["account_code", "fx_rate", "notes"],
     ),
+    "portfolio.adjust_assets_batch": _spec(
+        "portfolio.adjust_assets_batch",
+        "把汇总资产拆分为基金持仓、分币种现金余额和历史分红，并生成一张原子确认草稿",
+        "write_draft",
+        ["as_of", "source_asset_code", "positions", "cash_balances"],
+        ["dividends", "archive_source", "notes"],
+        {"dividends": [], "archive_source": True, "notes": ""},
+    ),
+    "holding.reconcile_position": _spec(
+        "holding.reconcile_position",
+        "按最终总股数对账现有持仓，适用于股票归属、转入和数量修正；工具计算增量并保留资产元数据",
+        "write_draft",
+        ["as_of", "asset_code", "target_quantity", "event_type"],
+        ["cost_price_spec", "notes"],
+        {"cost_price_spec": {"type": "latest_valuation"}, "notes": ""},
+    ),
+    "holding.record_fund_redemption": _spec(
+        "holding.record_fund_redemption",
+        "记录已发生的基金赎回或卖出，按现有估值建立缺失的持仓基线，并修正操作日后的剩余份额",
+        "write_draft",
+        ["date", "asset_code", "quantity", "nav"],
+        ["fee", "tax", "notes"],
+        {"fee": 0.0, "tax": 0.0, "notes": ""},
+    ),
 
     # Existing write chain and system actions.
     "trade.create_draft": _spec(
@@ -233,6 +257,33 @@ def validate_action(action: Dict[str, Any], *, flow_risk: str | None = None, cur
         return clarification(["shock_type"], "INVALID_SHOCK_TYPE")
     if tool_name == "cashflow.record_external" and str(arguments.get("cashflow_type") or "").lower() not in {"deposit", "withdrawal"}:
         return clarification(["cashflow_type"], "INVALID_EXTERNAL_CASHFLOW_TYPE")
+    if tool_name == "portfolio.adjust_assets_batch":
+        if not isinstance(arguments.get("positions"), list) or not arguments.get("positions"):
+            return clarification(["positions"], "INVALID_POSITION_LIST")
+        if not isinstance(arguments.get("cash_balances"), list) or not arguments.get("cash_balances"):
+            return clarification(["cash_balances"], "INVALID_CASH_BALANCE_LIST")
+        if not isinstance(arguments.get("dividends", []), list):
+            return clarification(["dividends"], "INVALID_DIVIDEND_LIST")
+    if tool_name == "holding.reconcile_position":
+        if str(arguments.get("event_type") or "").lower() not in {"vesting", "transfer_in", "position_correction"}:
+            return clarification(["event_type"], "INVALID_POSITION_EVENT_TYPE")
+        try:
+            if float(arguments.get("target_quantity")) <= 0:
+                return clarification(["target_quantity"], "INVALID_TARGET_QUANTITY")
+        except (TypeError, ValueError):
+            return clarification(["target_quantity"], "INVALID_TARGET_QUANTITY")
+        price_spec = arguments.get("cost_price_spec")
+        if not isinstance(price_spec, dict) or str(price_spec.get("type") or "") not in {"latest_valuation", "explicit"}:
+            return clarification(["cost_price_spec"], "INVALID_COST_PRICE_SPEC")
+        if price_spec.get("type") == "explicit" and _missing(price_spec.get("price")):
+            return clarification(["cost_price_spec.price"], "MISSING_EXPLICIT_COST_PRICE")
+    if tool_name == "holding.record_fund_redemption":
+        for key in ["quantity", "nav"]:
+            try:
+                if float(arguments.get(key)) <= 0:
+                    return clarification([key], f"INVALID_{key.upper()}")
+            except (TypeError, ValueError):
+                return clarification([key], f"INVALID_{key.upper()}")
     return normalized
 
 

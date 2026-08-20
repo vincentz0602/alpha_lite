@@ -735,6 +735,24 @@ class AssetCopilotTools:
 
     # ---------- draft-only write tools ----------
 
+    def portfolio__adjust_assets_batch(self, args: Dict[str, Any], context: Dict[str, Any]) -> Dict[str, Any]:
+        creator = context.get("draft_creator")
+        if callable(creator):
+            return creator("portfolio_adjustment", args, "")
+        return {"status": "PENDING_CONFIRMATION", "persisted_business_data": False, "draft": args}
+
+    def holding__reconcile_position(self, args: Dict[str, Any], context: Dict[str, Any]) -> Dict[str, Any]:
+        creator = context.get("draft_creator")
+        if callable(creator):
+            return creator("position_reconciliation", args, "")
+        return {"status": "PENDING_CONFIRMATION", "persisted_business_data": False, "draft": args}
+
+    def holding__record_fund_redemption(self, args: Dict[str, Any], context: Dict[str, Any]) -> Dict[str, Any]:
+        creator = context.get("draft_creator")
+        if callable(creator):
+            return creator("fund_redemption", args, "")
+        return {"status": "PENDING_CONFIRMATION", "persisted_business_data": False, "draft": args}
+
     def cashflow__record_dividend(self, args: Dict[str, Any], _context: Dict[str, Any]) -> Dict[str, Any]:
         draft = {"type": "dividend", **args}
         if draft.get("per_share_amount") is not None:

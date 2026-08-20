@@ -27,9 +27,11 @@ from domain.intent_parser import (
     build_command_generator_prompt,
     build_action_generator_prompt,
     recognize_actions,
+    DEEPSEEK_COMMAND_MAX_TOKENS,
 )
 from domain.flow_registry import public_flow_registry
 from domain.slot_resolvers import resolve_typed_slots
+from domain.security_lookup import resolve_security_clarification
 from domain.action_engine import ActionEngine
 from domain.tool_registry import public_tool_registry
 from storage.historical_prices import HistoricalPriceStore
@@ -50,6 +52,7 @@ PROVIDER_CACHE_TTL_SECONDS = 300
 LIVE_PRICE_CACHE_TTL_SECONDS = 60
 TRADE_HISTORY_LIMIT = 20
 DATA_MODE_OPTIONS = {"live", "debug"}
+PORTFOLIO_TRACKING_START = date(2026, 5, 1)
 _provider_cache: Dict[tuple, tuple] = {}
 
 # Setup references (injected later)
@@ -65,6 +68,11 @@ _historical_build_lock = threading.Lock()
 _pending_commands: Dict[str, Dict[str, Any]] = {}
 _command_lock = threading.Lock()
 COMMAND_TTL_MINUTES = 30
+BROKER_CASH_ACCOUNTS = {
+    "CNY": {"asset_code": "BROKER_CASH_CNY", "asset_name": "人民币股票账户现金"},
+    "HKD": {"asset_code": "BROKER_CASH_HKD", "asset_name": "港币股票账户现金"},
+    "USD": {"asset_code": "BROKER_CASH_USD", "asset_name": "美元股票账户现金"},
+}
 
 
 def _runtime_mode_state_path(live_base_dir: Path) -> Path:
@@ -124,6 +132,7 @@ class TradeEntry(BaseModel):
     tax: float = 0.0
     notes: Optional[str] = ""
     note: Optional[str] = ""
+    settlement_account: Optional[str] = ""
 
 class PortfolioGroupMember(BaseModel):
     asset_code: str
@@ -535,6 +544,14 @@ def _resolve_command_asset(token: str) -> Dict[str, str]:
     return {"asset_code": query, "asset_name": "", "market": market, "currency": currency}
 
 
+def _asset_code_matches(value: Any, expected: str) -> bool:
+    actual = str(value or "").strip().upper()
+    target = str(expected or "").strip().upper()
+    if actual == target:
+        return True
+    return actual.isdigit() and target.isdigit() and actual.zfill(len(target)) == target
+
+
 def _parse_trade_command(text: str) -> Dict[str, Any]:
     original = str(text or "").strip()
     if not original:
@@ -639,6 +656,7 @@ def _command_preview(draft: Dict[str, Any]) -> Dict[str, Any]:
         "gross_local": gross,
         "cash_change_local": round(cash_change, 6),
         "currency": str(draft.get("currency") or "CNY").upper(),
+        "settlement_account": str(draft.get("settlement_account") or ""),
         "warnings": warnings,
         "missing_fields": missing_fields,
         "can_execute": not warnings and not missing_fields,
@@ -831,6 +849,12 @@ def _dividend_preview(draft: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _command_preview_for(command: Dict[str, Any]) -> Dict[str, Any]:
+    if command.get("intent") == "holding.fund_redemption.create":
+        return _fund_redemption_preview(command["draft"])
+    if command.get("intent") == "holding.position.reconcile":
+        return _position_reconciliation_preview(command["draft"])
+    if command.get("intent") == "portfolio.adjustment.batch":
+        return _portfolio_adjustment_preview(command["draft"])
     if command.get("intent") == "cashflow.dividend.create":
         return _dividend_preview(command["draft"])
     if command.get("intent") in {"cashflow.interest.create", "cashflow.external.create"}:
@@ -884,17 +908,555 @@ def _persist_generic_cashflow(draft: Dict[str, Any], source_id: str = "") -> Dic
     return {"status": "success", "data": row}
 
 
+def _portfolio_adjustment_preview(draft: Dict[str, Any]) -> Dict[str, Any]:
+    as_of = str(draft.get("as_of") or "")
+    source_code = str(draft.get("source_asset_code") or "").strip().upper()
+    positions = draft.get("positions") if isinstance(draft.get("positions"), list) else []
+    cash_balances = draft.get("cash_balances") if isinstance(draft.get("cash_balances"), list) else []
+    dividends = draft.get("dividends") if isinstance(draft.get("dividends"), list) else []
+    missing_fields: List[str] = []
+    warnings: List[str] = []
+    try:
+        date.fromisoformat(as_of)
+    except ValueError:
+        missing_fields.append("有效的调整日期")
+    source_asset = next(
+        (item for item in get_assets(include_hidden=True) if str(item.get("asset_code") or "").upper() == source_code),
+        None,
+    )
+    if not source_code or source_asset is None:
+        missing_fields.append("可唯一识别的源资产")
+    if not positions:
+        missing_fields.append("至少一个目标持仓")
+    if not cash_balances:
+        missing_fields.append("至少一个最终现金余额")
+
+    position_rows = []
+    for index, item in enumerate(positions):
+        row = dict(item) if isinstance(item, dict) else {}
+        quantity = _to_float(row.get("quantity"))
+        cost_price = _to_float(row.get("cost_price"))
+        valuation_price = _to_float(row.get("valuation_price"))
+        required = ["asset_code", "asset_name", "asset_type", "layer", "market", "currency"]
+        absent = [key for key in required if not str(row.get(key) or "").strip()]
+        if absent or quantity <= 0 or cost_price <= 0 or valuation_price <= 0:
+            missing_fields.append(f"positions[{index}]完整资产、数量、成本价和估值价")
+        position_rows.append({
+            "asset_code": str(row.get("asset_code") or "").upper(),
+            "asset_name": str(row.get("asset_name") or ""),
+            "layer": str(row.get("layer") or ""),
+            "currency": str(row.get("currency") or "").upper(),
+            "quantity": quantity,
+            "cost_price": cost_price,
+            "valuation_price": valuation_price,
+            "cost_local": round(quantity * cost_price, 6),
+            "value_local": round(quantity * valuation_price, 6),
+            "unrealized_local": round(quantity * (valuation_price - cost_price), 6),
+        })
+
+    cash_rows = []
+    seen_accounts = set()
+    for index, item in enumerate(cash_balances):
+        row = dict(item) if isinstance(item, dict) else {}
+        account_code = str(row.get("account_code") or "").strip().upper()
+        currency = str(row.get("currency") or "").strip().upper()
+        amount = _to_float(row.get("amount"))
+        mode = str(row.get("mode") or "set").lower()
+        if not account_code or not str(row.get("account_name") or "").strip() or not str(row.get("layer") or "").strip() or not currency or amount < 0 or mode != "set":
+            missing_fields.append(f"cash_balances[{index}]完整账户、层级、币种、非负最终余额和mode=set")
+        if account_code in seen_accounts:
+            warnings.append(f"现金账户代码重复：{account_code}")
+        seen_accounts.add(account_code)
+        cash_rows.append({
+            "account_code": account_code,
+            "account_name": str(row.get("account_name") or ""),
+            "layer": str(row.get("layer") or ""),
+            "currency": currency,
+            "amount": amount,
+            "mode": mode,
+        })
+
+    dividend_rows = []
+    for index, item in enumerate(dividends):
+        row = dict(item) if isinstance(item, dict) else {}
+        gross = _to_float(row.get("gross_amount"))
+        tax = _to_float(row.get("tax"))
+        try:
+            date.fromisoformat(str(row.get("date") or ""))
+        except ValueError:
+            missing_fields.append(f"dividends[{index}]有效日期")
+        if not str(row.get("asset_code") or "").strip() or not str(row.get("currency") or "").strip() or gross <= 0:
+            missing_fields.append(f"dividends[{index}]资产、币种和税前总额")
+        if tax < 0 or tax > gross:
+            warnings.append(f"dividends[{index}]税额必须在0和税前总额之间")
+        dividend_rows.append({
+            "date": str(row.get("date") or ""),
+            "asset_code": str(row.get("asset_code") or "").upper(),
+            "currency": str(row.get("currency") or "").upper(),
+            "gross_amount": gross,
+            "tax": tax,
+            "net_amount": round(gross - tax, 8),
+        })
+    return {
+        "type": "portfolio_adjustment_batch",
+        "as_of": as_of,
+        "source_asset": source_asset or {},
+        "archive_source": bool(draft.get("archive_source", True)),
+        "positions": position_rows,
+        "cash_balances": cash_rows,
+        "dividends": dividend_rows,
+        "missing_fields": list(dict.fromkeys(missing_fields)),
+        "warnings": warnings,
+        "can_execute": not missing_fields and not warnings,
+    }
+
+
+def _persist_portfolio_adjustment_batch(draft: Dict[str, Any], source_id: str) -> Dict[str, Any]:
+    preview = _portfolio_adjustment_preview(draft)
+    if not preview["can_execute"]:
+        raise HTTPException(status_code=400, detail="；".join(preview["missing_fields"] + preview["warnings"]))
+    before_state = _capture_portfolio_adjustment_state()
+    storage_mgr._backup()
+    try:
+        as_of = str(draft["as_of"])
+        valuation_rows = []
+        trades = storage_mgr._read_csv_safe(storage_mgr.trades_path, _trade_columns())
+        for item in draft["positions"]:
+            code = str(item["asset_code"]).strip().upper()
+            currency = str(item["currency"]).upper()
+            quantity = _to_float(item["quantity"])
+            cost_price = _to_float(item["cost_price"])
+            valuation_price = _to_float(item["valuation_price"])
+            fx_rate = _latest_asset_fx(currency, 1.0 if currency == "CNY" else 0.0)
+            if fx_rate <= 0:
+                raise HTTPException(status_code=400, detail=f"无法取得 {currency}/CNY 汇率")
+            reset_uid = f"asset-reset-{code}"
+            if not trades.empty and "uid" in trades.columns:
+                trades = trades[trades["uid"].astype(str) != reset_uid]
+            gross_local = round(quantity * cost_price, 6)
+            trades = pd.concat([trades, pd.DataFrame([{
+                "uid": reset_uid, "date": as_of, "asset_code": code,
+                "asset_name": str(item["asset_name"]), "market": str(item["market"]),
+                "currency": currency, "side": "RESET", "quantity": quantity,
+                "price": cost_price, "fee": 0.0, "tax": 0.0, "fee_source": "none",
+                "fx_rate": fx_rate, "gross_local": gross_local, "net_local": gross_local,
+                "gross_cny": round(gross_local * fx_rate, 2), "net_cny": round(gross_local * fx_rate, 2),
+                "source_type": "portfolio_adjustment", "source_id": source_id,
+                "notes": str(draft.get("notes") or "asset split position reset"),
+            }])], ignore_index=True)
+            valuation_rows.append({
+                "uid": f"portfolio-adjustment-{code}", "date": as_of, "asset_code": code,
+                "asset_name": str(item["asset_name"]), "asset_type": str(item["asset_type"]),
+                "layer": str(item["layer"]), "market": str(item["market"]), "currency": currency,
+                "quantity": quantity, "price": valuation_price, "fx_rate": fx_rate,
+                "value_cny": round(quantity * valuation_price * fx_rate, 2),
+            })
+
+        for item in draft["cash_balances"]:
+            code = str(item["account_code"]).strip().upper()
+            currency = str(item["currency"]).upper()
+            amount = _to_float(item["amount"])
+            fx_rate = _latest_asset_fx(currency, 1.0 if currency == "CNY" else 0.0)
+            if fx_rate <= 0:
+                raise HTTPException(status_code=400, detail=f"无法取得 {currency}/CNY 汇率")
+            valuation_rows.append({
+                "uid": f"portfolio-adjustment-{code}", "date": as_of, "asset_code": code,
+                "asset_name": str(item["account_name"]), "asset_type": "现金 (Cash)",
+                "layer": str(item["layer"]), "market": "现金", "currency": currency,
+                "quantity": amount, "price": 1.0, "fx_rate": fx_rate,
+                "value_cny": round(amount * fx_rate, 2),
+            })
+
+        trades.to_csv(storage_mgr.trades_path, index=False)
+        storage_mgr.save_valuations(pd.DataFrame(valuation_rows))
+        dividend_results = []
+        for index, item in enumerate(draft.get("dividends") or []):
+            gross = _to_float(item["gross_amount"])
+            tax = _to_float(item.get("tax"))
+            currency = str(item["currency"]).upper()
+            fx_rate = _to_float(item.get("fx_rate"))
+            if fx_rate <= 0 and currency == "CNY":
+                fx_rate = 1.0
+            if fx_rate <= 0:
+                historical_fx = _fetch_fx_rate(
+                    currency, "CNY", as_of=date.fromisoformat(str(item["date"])), refresh=False
+                )
+                fx_rate = _to_float(historical_fx.get("rate")) if historical_fx.get("ok") else 0.0
+            if fx_rate <= 0:
+                fx_rate = _latest_asset_fx(currency, 0.0)
+            if fx_rate <= 0:
+                raise HTTPException(status_code=400, detail=f"无法取得 {item['date']} 的 {currency}/CNY 汇率")
+            dividend_results.append(add_dividend(DividendEntry(
+                uid=f"portfolio-adjustment-dividend-{source_id}-{index}",
+                payment_date=str(item["date"]), asset_code=str(item["asset_code"]).upper(),
+                asset_name=str(item.get("asset_name") or ""), asset_type="基金", market="场外基金",
+                currency=currency, amount_basis="total", gross_amount=gross,
+                tax=tax, net_amount=gross - tax, fx_rate=fx_rate,
+                notes=str(item.get("notes") or draft.get("notes") or "DBS资产拆分补记分红"),
+                source_type="natural_language_batch", source_id=source_id,
+            ))["data"])
+        if bool(draft.get("archive_source", True)):
+            _set_asset_visibility(str(draft["source_asset_code"]).upper(), "ARCHIVED", f"split by command {source_id}")
+        after_state = _capture_portfolio_adjustment_state()
+        _record_trade_action(f"portfolio adjustment split {draft['source_asset_code']}", before_state, after_state)
+        return {
+            "status": "success", "source_asset_code": str(draft["source_asset_code"]).upper(),
+            "valuation_rows": valuation_rows, "dividends": dividend_results,
+            "source_archived": bool(draft.get("archive_source", True)),
+        }
+    except Exception:
+        _restore_trade_state(before_state)
+        raise
+
+
+def _position_reconciliation_preview(draft: Dict[str, Any]) -> Dict[str, Any]:
+    as_of = str(draft.get("as_of") or "")
+    code = str(draft.get("asset_code") or "").strip().upper()
+    asset = next(
+        (item for item in get_assets(include_hidden=True) if _asset_code_matches(item.get("asset_code"), code)),
+        None,
+    )
+    missing_fields: List[str] = []
+    warnings: List[str] = []
+    try:
+        date.fromisoformat(as_of)
+    except ValueError:
+        missing_fields.append("有效的归属或调整日期")
+    if asset is None:
+        missing_fields.append("现有持仓资产")
+        asset = {}
+    current_quantity = _to_float(asset.get("quantity"))
+    target_quantity = _to_float(draft.get("target_quantity"))
+    delta_quantity = round(target_quantity - current_quantity, 8)
+    event_type = str(draft.get("event_type") or "").lower()
+    if target_quantity <= 0:
+        missing_fields.append("大于0的最终总股数")
+    if event_type not in {"vesting", "transfer_in", "position_correction"}:
+        missing_fields.append("有效的持仓变动类型")
+    if event_type in {"vesting", "transfer_in"} and delta_quantity <= 0:
+        warnings.append("归属或转入后的总股数必须大于当前持仓")
+    price_spec = draft.get("cost_price_spec") if isinstance(draft.get("cost_price_spec"), dict) else {}
+    price_type = str(price_spec.get("type") or "latest_valuation")
+    if price_type == "explicit":
+        cost_price = _to_float(price_spec.get("price"))
+    else:
+        cost_price = _to_float(asset.get("price"))
+    valuation_price = _to_float(asset.get("price"))
+    if cost_price <= 0:
+        missing_fields.append("当天成本价")
+    if valuation_price <= 0:
+        missing_fields.append("当前估值价")
+    currency = str(asset.get("currency") or "").upper()
+    trade_position_quantity = _trade_position_quantity(code)
+    return {
+        "type": "position_reconciliation",
+        "as_of": as_of,
+        "asset_code": code,
+        "asset_name": str(asset.get("asset_name") or ""),
+        "asset_type": str(asset.get("asset_type") or ""),
+        "layer": str(asset.get("layer") or ""),
+        "market": str(asset.get("market") or ""),
+        "currency": currency,
+        "event_type": event_type,
+        "current_quantity": current_quantity,
+        "current_as_of": str(asset.get("date") or as_of),
+        "target_quantity": target_quantity,
+        "delta_quantity": delta_quantity,
+        "trade_position_quantity": trade_position_quantity,
+        "baseline_required": abs(trade_position_quantity - current_quantity) > 1e-8,
+        "cost_price": cost_price,
+        "valuation_price": valuation_price,
+        "incremental_cost_local": round(max(delta_quantity, 0.0) * cost_price, 6),
+        "target_value_local": round(target_quantity * valuation_price, 6),
+        "fx_rate": _to_float(asset.get("fx_rate")),
+        "missing_fields": list(dict.fromkeys(missing_fields)),
+        "warnings": warnings,
+        "can_execute": not missing_fields and not warnings,
+    }
+
+
+def _persist_position_reconciliation(draft: Dict[str, Any], source_id: str) -> Dict[str, Any]:
+    preview = _position_reconciliation_preview(draft)
+    if not preview["can_execute"]:
+        raise HTTPException(status_code=400, detail="；".join(preview["missing_fields"] + preview["warnings"]))
+    before_state = _capture_trade_state()
+    storage_mgr._backup()
+    try:
+        code = preview["asset_code"]
+        delta = _to_float(preview["delta_quantity"])
+        cost_price = _to_float(preview["cost_price"])
+        fx_rate = _to_float(preview["fx_rate"]) or _latest_asset_fx(preview["currency"], 1.0 if preview["currency"] == "CNY" else 0.0)
+        if fx_rate <= 0:
+            raise HTTPException(status_code=400, detail=f"无法取得 {preview['currency']}/CNY 汇率")
+        trades = storage_mgr._read_csv_safe(storage_mgr.trades_path, _trade_columns())
+        if preview["baseline_required"]:
+            reset_uid = f"asset-reset-{code}"
+            if not trades.empty:
+                trades = trades[trades["uid"].astype(str) != reset_uid]
+            baseline_quantity = _to_float(preview["current_quantity"])
+            baseline_price = _to_float(preview["valuation_price"])
+            baseline_gross = round(baseline_quantity * baseline_price, 6)
+            reset_row = {
+                "uid": reset_uid, "date": preview["current_as_of"], "asset_code": code,
+                "asset_name": preview["asset_name"], "market": preview["market"],
+                "currency": preview["currency"], "side": "RESET", "quantity": baseline_quantity,
+                "price": baseline_price, "fee": 0.0, "tax": 0.0, "fee_source": "none",
+                "fx_rate": fx_rate, "gross_local": baseline_gross, "net_local": baseline_gross,
+                "gross_cny": round(baseline_gross * fx_rate, 2),
+                "net_cny": round(baseline_gross * fx_rate, 2),
+                "source_type": "asset_reset", "source_id": code,
+                "notes": "position baseline created before balance reconciliation",
+            }
+            trades = pd.concat([trades, pd.DataFrame([reset_row])], ignore_index=True)
+        event_uid = f"position-reconcile-{source_id}"
+        gross_local = round(abs(delta) * cost_price, 6)
+        side = "BUY" if delta > 0 else "SELL"
+        note = str(draft.get("notes") or f"position reconciled to {preview['target_quantity']}").strip()
+        marker = f"[自然语言指令:{source_id}]"
+        if marker not in note:
+            note = f"{note} {marker}".strip()
+        trade_row = {
+            "uid": event_uid, "date": preview["as_of"], "asset_code": code,
+            "asset_name": preview["asset_name"], "market": preview["market"],
+            "currency": preview["currency"], "side": side, "quantity": abs(delta),
+            "price": cost_price, "fee": 0.0, "tax": 0.0, "fee_source": "none",
+            "fx_rate": fx_rate, "gross_local": gross_local, "net_local": gross_local,
+            "gross_cny": round(gross_local * fx_rate, 2), "net_cny": round(gross_local * fx_rate, 2),
+            "source_type": "stock_vesting" if preview["event_type"] == "vesting" else preview["event_type"],
+            "source_id": source_id,
+            "notes": note,
+        }
+        trades = pd.concat([trades, pd.DataFrame([trade_row])], ignore_index=True)
+        trades.to_csv(storage_mgr.trades_path, index=False)
+        existing = next(
+            item for item in get_assets(include_hidden=True)
+            if _asset_code_matches(item.get("asset_code"), code)
+        )
+        valuation_row = {
+            "uid": existing.get("uid") or f"position-reconcile-{code}",
+            "date": preview["as_of"], "asset_code": code, "asset_name": preview["asset_name"],
+            "asset_type": preview["asset_type"], "layer": preview["layer"], "market": preview["market"],
+            "currency": preview["currency"], "quantity": preview["target_quantity"],
+            "price": preview["valuation_price"], "fx_rate": fx_rate,
+            "value_cny": round(preview["target_quantity"] * preview["valuation_price"] * fx_rate, 2),
+        }
+        storage_mgr.save_valuations(pd.DataFrame([valuation_row]))
+        after_state = _capture_trade_state()
+        _record_trade_action(f"position reconcile {code} to {preview['target_quantity']}", before_state, after_state)
+        return {"status": "success", "trade": trade_row, "valuation": valuation_row, "preview": preview}
+    except Exception:
+        _restore_trade_state(before_state)
+        raise
+
+
+def _fund_redemption_preview(draft: Dict[str, Any]) -> Dict[str, Any]:
+    trade_date = str(draft.get("date") or "")
+    code = str(draft.get("asset_code") or "").strip().upper()
+    asset = next(
+        (item for item in get_assets(include_hidden=True) if _asset_code_matches(item.get("asset_code"), code)),
+        None,
+    )
+    missing_fields: List[str] = []
+    warnings: List[str] = []
+    try:
+        date.fromisoformat(trade_date)
+    except ValueError:
+        missing_fields.append("有效的操作日期")
+    if asset is None:
+        missing_fields.append("现有基金持仓")
+        asset = {}
+    current_quantity = _to_float(asset.get("quantity"))
+    quantity = _to_float(draft.get("quantity"))
+    nav = _to_float(draft.get("nav"))
+    fee = _to_float(draft.get("fee"))
+    tax = _to_float(draft.get("tax"))
+    if quantity <= 0:
+        missing_fields.append("大于0的卖出份额")
+    if nav <= 0:
+        missing_fields.append("大于0的成交净值")
+    if quantity > current_quantity + 1e-8:
+        warnings.append(f"卖出份额超过当前持仓 {current_quantity:g} 份")
+    if fee < 0 or tax < 0:
+        warnings.append("费用和税费不能为负数")
+    trades = storage_mgr._read_csv_safe(storage_mgr.trades_path, _trade_columns())
+    duplicate = False
+    if not trades.empty:
+        for row in trades.fillna("").to_dict(orient="records"):
+            if (
+                _asset_code_matches(row.get("asset_code"), code)
+                and str(row.get("date") or "") == trade_date
+                and str(row.get("side") or "").upper() == "SELL"
+                and abs(_to_float(row.get("quantity")) - quantity) < 1e-8
+                and abs(_to_float(row.get("price")) - nav) < 1e-8
+            ):
+                duplicate = True
+                break
+    if duplicate:
+        warnings.append("相同日期、份额和净值的基金卖出记录已存在")
+    gross = round(quantity * nav, 6)
+    return {
+        "type": "fund_redemption", "date": trade_date,
+        "asset_code": code, "asset_name": str(asset.get("asset_name") or ""),
+        "asset_type": str(asset.get("asset_type") or ""), "layer": str(asset.get("layer") or ""),
+        "market": str(asset.get("market") or ""), "currency": str(asset.get("currency") or "CNY").upper(),
+        "current_quantity": current_quantity, "quantity": quantity,
+        "remaining_quantity": round(current_quantity - quantity, 8),
+        "nav": nav, "gross_local": gross, "fee": fee, "tax": tax,
+        "net_local": round(gross - fee - tax, 6),
+        "baseline_required": _trade_position_quantity(code) <= 0,
+        "missing_fields": list(dict.fromkeys(missing_fields)), "warnings": warnings,
+        "can_execute": not missing_fields and not warnings,
+    }
+
+
+def _persist_fund_redemption(draft: Dict[str, Any], source_id: str) -> Dict[str, Any]:
+    preview = _fund_redemption_preview(draft)
+    if not preview["can_execute"]:
+        raise HTTPException(status_code=400, detail="；".join(preview["missing_fields"] + preview["warnings"]))
+    before_state = _capture_trade_state()
+    storage_mgr._backup()
+    try:
+        code = preview["asset_code"]
+        trade_day = date.fromisoformat(preview["date"])
+        valuations = storage_mgr._read_csv_safe(storage_mgr.valuations_path, [
+            "uid", "date", "asset_code", "asset_name", "asset_type", "layer", "market", "currency",
+            "quantity", "price", "fx_rate", "value_cny",
+        ])
+        code_mask = valuations["asset_code"].map(lambda value: _asset_code_matches(value, code))
+        asset_history = valuations[code_mask].copy()
+        asset_history["_date"] = pd.to_datetime(asset_history["date"], errors="coerce").dt.date
+        pre_rows = asset_history[asset_history["_date"] < trade_day].sort_values("_date")
+        baseline = (pre_rows.iloc[-1] if not pre_rows.empty else asset_history.sort_values("_date").iloc[0]).to_dict()
+        fx_rate = _to_float(baseline.get("fx_rate")) or 1.0
+
+        trades = storage_mgr._read_csv_safe(storage_mgr.trades_path, _trade_columns())
+        if preview["baseline_required"]:
+            reset_uid = f"asset-reset-{code}"
+            if not trades.empty:
+                trades = trades[trades["uid"].astype(str) != reset_uid]
+            baseline_quantity = preview["current_quantity"]
+            baseline_price = _to_float(baseline.get("price"))
+            baseline_gross = round(baseline_quantity * baseline_price, 6)
+            reset_row = {
+                "uid": reset_uid, "date": str(baseline.get("date") or preview["date"]),
+                "asset_code": code, "asset_name": preview["asset_name"], "market": preview["market"],
+                "currency": preview["currency"], "side": "RESET", "quantity": baseline_quantity,
+                "price": baseline_price, "fee": 0.0, "tax": 0.0, "fee_source": "none",
+                "fx_rate": fx_rate, "gross_local": baseline_gross, "net_local": baseline_gross,
+                "gross_cny": round(baseline_gross * fx_rate, 2), "net_cny": round(baseline_gross * fx_rate, 2),
+                "source_type": "asset_reset", "source_id": code,
+                "notes": "position baseline created for historical fund redemption",
+            }
+            trades = pd.concat([trades, pd.DataFrame([reset_row])], ignore_index=True)
+
+        sell_uid = f"fund-redemption-{source_id}"
+        note = str(draft.get("notes") or "基金赎回").strip()
+        marker = f"[自然语言指令:{source_id}]"
+        if marker not in note:
+            note = f"{note} {marker}".strip()
+        sell_row = {
+            "uid": sell_uid, "date": preview["date"], "asset_code": code,
+            "asset_name": preview["asset_name"], "market": preview["market"], "currency": preview["currency"],
+            "side": "SELL", "quantity": preview["quantity"], "price": preview["nav"],
+            "fee": preview["fee"], "tax": preview["tax"],
+            "fee_source": "manual" if preview["fee"] or preview["tax"] else "none", "fx_rate": fx_rate,
+            "gross_local": preview["gross_local"], "net_local": preview["net_local"],
+            "gross_cny": round(preview["gross_local"] * fx_rate, 2),
+            "net_cny": round(preview["net_local"] * fx_rate, 2),
+            "source_type": "fund_redemption", "source_id": source_id,
+            "notes": note,
+        }
+        trades = pd.concat([trades, pd.DataFrame([sell_row])], ignore_index=True)
+        trades.to_csv(storage_mgr.trades_path, index=False)
+
+        valuation_dates = pd.to_datetime(valuations["date"], errors="coerce").dt.date
+        affected = code_mask & valuation_dates.map(lambda value: pd.notna(value) and value >= trade_day)
+        valuations.loc[affected, "quantity"] = preview["remaining_quantity"]
+        valuations.loc[affected, "value_cny"] = (
+            pd.to_numeric(valuations.loc[affected, "price"], errors="coerce").fillna(0.0)
+            * pd.to_numeric(valuations.loc[affected, "fx_rate"], errors="coerce").fillna(1.0)
+            * preview["remaining_quantity"]
+        ).round(2)
+        if not ((code_mask) & (valuations["date"].astype(str) == preview["date"])).any():
+            sale_valuation = {
+                "uid": baseline.get("uid") or f"fund-redemption-{code}", "date": preview["date"],
+                "asset_code": code, "asset_name": preview["asset_name"], "asset_type": preview["asset_type"],
+                "layer": preview["layer"], "market": preview["market"], "currency": preview["currency"],
+                "quantity": preview["remaining_quantity"], "price": preview["nav"], "fx_rate": fx_rate,
+                "value_cny": round(preview["remaining_quantity"] * preview["nav"] * fx_rate, 2),
+            }
+            valuations = pd.concat([valuations, pd.DataFrame([sale_valuation])], ignore_index=True)
+        valuations = valuations.sort_values("date", kind="mergesort")
+        valuations.to_csv(storage_mgr.valuations_path, index=False)
+        if preview["remaining_quantity"] <= 1e-8:
+            _set_asset_visibility(code, "ARCHIVED", "auto archived after position closed")
+        after_state = _capture_trade_state()
+        _record_trade_action(f"fund redemption {code} {preview['quantity']}", before_state, after_state)
+        return {"status": "success", "trade": sell_row, "preview": preview}
+    except Exception:
+        _restore_trade_state(before_state)
+        raise
+
+
 def _create_copilot_pending_draft(kind: str, incoming: Dict[str, Any], source_ref: str = "") -> Dict[str, Any]:
     draft = dict(incoming or {})
     intent = ""
-    if kind == "trade":
+    if kind == "fund_redemption":
+        asset_token = str(draft.get("asset_code") or "").strip()
+        alias = {"中银天添": "ZY030203", "中银天添-FOF": "ZY030203"}
+        draft = {
+            "date": str(draft.get("date") or date.today().isoformat()),
+            "asset_code": alias.get(asset_token, asset_token).upper(),
+            "quantity": draft.get("quantity"), "nav": draft.get("nav"),
+            "fee": _to_float(draft.get("fee")), "tax": _to_float(draft.get("tax")),
+            "notes": str(draft.get("notes") or ""),
+        }
+        intent = "holding.fund_redemption.create"
+    elif kind == "position_reconciliation":
+        asset_token = str(draft.get("asset_code") or "").strip()
+        alias = {"腾讯": "0700", "腾讯股票": "0700", "腾讯控股": "0700"}
+        resolved_code = alias.get(asset_token, asset_token).upper()
+        draft = {
+            "as_of": str(draft.get("as_of") or date.today().isoformat()),
+            "asset_code": resolved_code,
+            "target_quantity": draft.get("target_quantity"),
+            "event_type": str(draft.get("event_type") or "position_correction").lower(),
+            "cost_price_spec": dict(draft.get("cost_price_spec") or {"type": "latest_valuation"}),
+            "notes": str(draft.get("notes") or ""),
+        }
+        intent = "holding.position.reconcile"
+    elif kind == "portfolio_adjustment":
+        draft = {
+            "as_of": str(draft.get("as_of") or date.today().isoformat()),
+            "source_asset_code": str(draft.get("source_asset_code") or "").strip().upper(),
+            "positions": [dict(item) for item in (draft.get("positions") or []) if isinstance(item, dict)],
+            "cash_balances": [dict(item) for item in (draft.get("cash_balances") or []) if isinstance(item, dict)],
+            "dividends": [dict(item) for item in (draft.get("dividends") or []) if isinstance(item, dict)],
+            "archive_source": bool(draft.get("archive_source", True)),
+            "notes": str(draft.get("notes") or ""),
+        }
+        intent = "portfolio.adjustment.batch"
+    elif kind == "trade":
         asset = _resolve_command_asset(str(draft.get("asset_code") or ""))
+        for key in ("asset_name", "market", "currency"):
+            if str(draft.get(key) or "").strip():
+                asset[key] = str(draft[key]).strip()
+        quantity = draft.get("quantity")
+        if str(quantity or "").strip().upper() in {"ALL", "全部", "所有", "清仓"}:
+            quantity = _trade_position_quantity(asset["asset_code"])
+        side = str(draft.get("side") or "").upper()
+        settlement_account = str(draft.get("settlement_account") or "").strip().upper()
+        if not settlement_account and side == "SELL":
+            settlement_account = BROKER_CASH_ACCOUNTS.get(
+                str(asset.get("currency") or "CNY").upper(), {}
+            ).get("asset_code", "")
         normalized = {
             "trade_date": str(draft.get("trade_date") or draft.get("date") or date.today().isoformat()),
             **asset,
-            "side": str(draft.get("side") or "").upper(),
-            "quantity": draft.get("quantity"), "price": draft.get("price"),
+            "side": side,
+            "quantity": quantity, "price": draft.get("price"),
             "fee": _to_float(draft.get("fee")), "tax": _to_float(draft.get("tax")),
+            "settlement_account": settlement_account,
             "notes": str(draft.get("notes") or ""),
         }
         if draft.get("currency"):
@@ -1241,7 +1803,7 @@ def stream_natural_language_command(payload: NaturalLanguageCommandRequest):
                     f"user_text: {payload.text.strip()}"
                 ),
                 model="deepseek-v4-pro",
-                max_tokens=4096,
+                max_tokens=DEEPSEEK_COMMAND_MAX_TOKENS,
                 reasoning_effort="high",
                 json_output=True,
             ):
@@ -1267,6 +1829,7 @@ def stream_natural_language_command(payload: NaturalLanguageCommandRequest):
                     f"DeepSeek最终JSON解析失败：{error.msg} at {error.pos}; "
                     f"finish_reason={finish_reason or 'unknown'}; tail={tail}"
                 ) from error
+            model_result = resolve_security_clarification(payload.text.strip(), model_result, current_date=date.today())
             recognition = {
                 "flow": str(model_result.get("flow") or ""),
                 "flow_risk": str(model_result.get("flow_risk") or ""),
@@ -1285,6 +1848,8 @@ def stream_natural_language_command(payload: NaturalLanguageCommandRequest):
                     },
                 },
             }
+            if isinstance(model_result.get("security_lookup"), dict):
+                recognition["security_lookup"] = model_result["security_lookup"]
             execution = _action_engine().execute(
                 recognition["actions"],
                 user_text=payload.text.strip(),
@@ -1308,7 +1873,7 @@ def get_command_parser_info():
         "model": "deepseek-v4-pro",
         "provider": "DeepSeek OpenAI-compatible API",
         "temperature": 0.0,
-        "max_tokens": 4096,
+        "max_tokens": DEEPSEEK_COMMAND_MAX_TOKENS,
         "response_format": "json_object",
         "reasoning_mode": "thinking/high",
         "chain_of_thought_enabled": True,
@@ -1363,7 +1928,13 @@ def confirm_natural_language_command(command_id: str, payload: CommandConfirmReq
         note = str(draft.get("notes") or "").strip()
         draft["notes"] = f"{note} [自然语言指令:{command_id}]".strip()
         try:
-            if command.get("intent") == "cashflow.dividend.create":
+            if command.get("intent") == "holding.fund_redemption.create":
+                result = {"status": "success", "data": _persist_fund_redemption(draft, command_id)}
+            elif command.get("intent") == "holding.position.reconcile":
+                result = {"status": "success", "data": _persist_position_reconciliation(draft, command_id)}
+            elif command.get("intent") == "portfolio.adjustment.batch":
+                result = {"status": "success", "data": _persist_portfolio_adjustment_batch(draft, command_id)}
+            elif command.get("intent") == "cashflow.dividend.create":
                 draft["source_type"] = "natural_language"
                 draft["source_id"] = command_id
                 result = add_dividend(DividendEntry(**draft))
@@ -1455,6 +2026,7 @@ def delete_dividend(uid: str):
 
 def _income_events() -> List[Dict[str, Any]]:
     events: List[Dict[str, Any]] = []
+    latest_assets = _latest_asset_snapshot_map(include_hidden=True)
     cashflows = _cashflow_frame()
     cashflow_rows = cashflows.fillna("").to_dict(orient="records") if not cashflows.empty else []
     for row in cashflow_rows:
@@ -1489,14 +2061,19 @@ def _income_events() -> List[Dict[str, Any]]:
             if not pnl:
                 continue
             trade_date = str(row.get("date") or "")
+            asset_code = str(row.get("asset_code") or "").upper()
+            asset_name = str(row.get("asset_name") or "").strip()
+            if asset_name.lower() == "nan":
+                asset_name = ""
+            asset_name = asset_name or str(latest_assets.get(asset_code, {}).get("asset_name") or "")
             events.append({
                 "event_id": uid,
                 "date": trade_date,
                 "year": trade_date[:4],
                 "income_type": "sale_realized",
                 "income_type_label": "卖出已实现收益",
-                "asset_code": str(row.get("asset_code") or "").upper(),
-                "asset_name": str(row.get("asset_name") or ""),
+                "asset_code": asset_code,
+                "asset_name": asset_name,
                 "currency": str(row.get("currency") or "CNY").upper(),
                 "amount_local": _to_float(pnl.get("realized_pnl_local")),
                 "amount_cny": _to_float(pnl.get("realized_pnl_cny")),
@@ -1639,12 +2216,19 @@ def add_trade(entry: TradeEntry):
 
         df = pd.DataFrame([row])
         storage_mgr._append_csv_safe(storage_mgr.trades_path, df, unique_cols=["uid"])
-        _sync_assets_from_trade_positions({row["asset_code"]})
+        if str(entry.settlement_account or "").strip():
+            cash_delta = net_local if side == "SELL" else -net_local
+            _adjust_broker_cash_balance(
+                str(entry.settlement_account), currency, cash_delta, str(entry.trade_date)
+            )
+        _apply_trade_to_canonical_position(row)
         _record_trade_action(f"trade {side} {row['asset_code']}", before_state, _capture_trade_state())
         return {"status": "success", "message": f"saved {row['asset_code']} {side}", "data": row}
     except HTTPException:
+        _restore_trade_state(before_state)
         raise
     except Exception as e:
+        _restore_trade_state(before_state)
         raise HTTPException(status_code=400, detail=str(e))
 
 
@@ -1656,13 +2240,16 @@ def delete_trade(uid: str):
         df = storage_mgr._read_csv_safe(storage_mgr.trades_path, default_columns)
         if df.empty:
             return {"status": "success", "message": "empty"}
-        deleted_codes = set(df[df["uid"].astype(str) == uid].get("asset_code", pd.Series(dtype=str)).fillna("").astype(str).str.upper())
+        deleted_rows = df[df["uid"].astype(str) == uid].copy()
         df = df[df["uid"].astype(str) != uid]
         df.to_csv(storage_mgr.trades_path, index=False)
-        _sync_assets_from_trade_positions(deleted_codes)
+        for row in deleted_rows.fillna("").to_dict(orient="records"):
+            if str(row.get("side") or "").upper() in {"BUY", "SELL"}:
+                _apply_trade_to_canonical_position(row, reverse=True)
         _record_trade_action(f"delete trade {uid}", before_state, _capture_trade_state())
         return {"status": "success", "message": "deleted"}
     except Exception as e:
+        _restore_trade_state(before_state)
         raise HTTPException(status_code=400, detail=str(e))
 
 
@@ -1675,15 +2262,150 @@ def get_trade_position_summary():
     df = storage_mgr._read_csv_safe(storage_mgr.trades_path, default_columns)
     if df.empty:
         return []
-    return _build_trade_position_summary(df)
+    visibility = _asset_visibility_map()
+    return [
+        item for item in _build_trade_position_summary(df)
+        if _to_float(item.get("position_qty")) > 1e-8
+        and visibility.get(str(item.get("asset_code") or "").upper(), {}).get("visibility", "VISIBLE")
+        not in {"HIDDEN", "ARCHIVED"}
+    ]
+
+
+def _apply_canonical_stock_quantity(item: Dict[str, object], canonical: Dict[str, object]) -> bool:
+    canonical_quantity = _to_float(canonical.get("quantity"))
+    avg_cost_local = _to_float(item.get("avg_cost_local"))
+    if canonical_quantity <= 1e-8 or avg_cost_local <= 0:
+        return False
+
+    current_price = _to_float(canonical.get("price"))
+    market_value_cny = _to_float(canonical.get("value_cny"))
+    fx_rate = _to_float(canonical.get("fx_rate")) or 1.0
+    if current_price > 0 and canonical_quantity > 0 and market_value_cny > 0:
+        fx_rate = market_value_cny / (canonical_quantity * current_price)
+
+    position_cost_local = canonical_quantity * avg_cost_local
+    position_cost_cny = position_cost_local * fx_rate
+    market_value_local = canonical_quantity * current_price
+    unrealized_local = market_value_local - position_cost_local
+    unrealized_cny = market_value_cny - position_cost_cny
+    realized_local = _to_float(item.get("realized_pnl_local"))
+    realized_cny = _to_float(item.get("realized_pnl_cny"))
+    total_pnl_local = realized_local + unrealized_local
+    total_pnl_cny = realized_cny + unrealized_cny
+    current_return = unrealized_local / position_cost_local if position_cost_local > 0 else 0.0
+    current_annualized = _annualized_return(current_return, int(_to_float(item.get("current_holding_days"))))
+    lifecycle_base_cny = _to_float(item.get("total_buy_local")) * fx_rate
+    lifecycle_return = total_pnl_cny / lifecycle_base_cny if lifecycle_base_cny > 0 else current_return
+    lifecycle_annualized = _annualized_return(lifecycle_return, int(_to_float(item.get("lifecycle_days"))))
+
+    item.update({
+        "avg_cost_local": round(avg_cost_local, 6),
+        "position_cost_local": round(position_cost_local, 6),
+        "position_cost_cny": round(position_cost_cny, 2),
+        "market_value_local": round(market_value_local, 6),
+        "market_value_cny": round(market_value_cny, 2),
+        "unrealized_pnl_local": round(unrealized_local, 6),
+        "unrealized_pnl_cny": round(unrealized_cny, 2),
+        "total_pnl_local": round(total_pnl_local, 6),
+        "total_pnl_cny": round(total_pnl_cny, 2),
+        "current_return_pct": round(current_return * 100, 2),
+        "current_annualized_return_pct": round(current_annualized, 2) if current_annualized is not None else None,
+        "lifecycle_return_pct": round(lifecycle_return * 100, 2),
+        "lifecycle_annualized_return_pct": round(lifecycle_annualized, 2) if lifecycle_annualized is not None else None,
+        "quantity_reconciled_to_canonical": True,
+        "quantity_source": "CANONICAL_VALUATION",
+        "cost_source": str(item.get("cost_source") or "TRADE_AVERAGE_COST"),
+    })
+    return True
 
 
 @app.get("/api/assets/performance")
 def get_asset_performance():
     df = storage_mgr._read_csv_safe(storage_mgr.trades_path, _trade_columns())
-    if df.empty:
-        return {"summary": {}, "assets": [], "sell_events": []}
-    return _build_asset_performance(df)
+    result = _build_asset_performance(df) if not df.empty else {"summary": {}, "assets": [], "sell_events": []}
+    performance_map = {
+        str(item.get("asset_code") or "").upper(): item
+        for item in (result.get("assets") or [])
+    }
+    canonical_assets = get_assets(include_hidden=False)
+    assets: List[Dict[str, object]] = []
+    for canonical in canonical_assets:
+        code = str(canonical.get("asset_code") or "").upper()
+        item = dict(performance_map.get(code) or {})
+        canonical_quantity = _to_float(canonical.get("quantity"))
+        replay_quantity = _to_float(item.get("position_qty"))
+        has_cost_history = bool(item)
+        quantity_matches = has_cost_history and abs(canonical_quantity - replay_quantity) <= 1e-8
+        fixed_stock_basis = (
+            has_cost_history
+            and item.get("cost_source") == "BROKER_FIXED_BASELINE"
+            and _is_stock_asset(canonical)
+            and _apply_canonical_stock_quantity(item, canonical)
+        )
+        if fixed_stock_basis and quantity_matches:
+            item["quantity_reconciled_to_canonical"] = False
+        canonical_stock_quantity = (
+            has_cost_history
+            and not quantity_matches
+            and _is_stock_asset(canonical)
+            and (fixed_stock_basis or _apply_canonical_stock_quantity(item, canonical))
+        )
+        item.update({
+            "asset_code": code,
+            "asset_name": str(canonical.get("asset_name") or item.get("asset_name") or code),
+            "market": str(canonical.get("market") or item.get("market") or ""),
+            "currency": str(canonical.get("currency") or item.get("currency") or "CNY").upper(),
+            "position_qty": round(canonical_quantity, 8),
+            "current_price": round(_to_float(canonical.get("price")), 6),
+            "market_value_cny": round(_to_float(canonical.get("value_cny")), 2),
+            "status": "OPEN" if canonical_quantity > 1e-8 else "CLOSED",
+            "data_status": "OK" if quantity_matches or canonical_stock_quantity else ("POSITION_MISMATCH" if has_cost_history else "NO_COST_HISTORY"),
+            "trade_replay_quantity": round(replay_quantity, 8),
+        })
+        if not quantity_matches and not canonical_stock_quantity:
+            for field in [
+                "avg_cost_local", "position_cost_local", "position_cost_cny", "realized_pnl_local",
+                "realized_pnl_cny", "unrealized_pnl_local", "unrealized_pnl_cny", "total_pnl_local",
+                "total_pnl_cny", "current_return_pct", "current_annualized_return_pct",
+                "lifecycle_return_pct", "lifecycle_annualized_return_pct",
+            ]:
+                item[field] = None
+        assets.append(item)
+
+    open_assets = [item for item in assets if item.get("status") == "OPEN"]
+    covered = [item for item in open_assets if item.get("data_status") == "OK"]
+    missing_cost = [item for item in open_assets if item.get("data_status") == "NO_COST_HISTORY"]
+    position_mismatches = [item for item in open_assets if item.get("data_status") == "POSITION_MISMATCH"]
+    canonical_quantity_assets = [item for item in covered if item.get("quantity_reconciled_to_canonical")]
+    broker_cost_assets = [item for item in covered if item.get("cost_source") == "BROKER_FIXED_BASELINE"]
+    market_value_cny = round(sum(_to_float(item.get("market_value_cny")) for item in open_assets), 2)
+    covered_market_value_cny = round(sum(_to_float(item.get("market_value_cny")) for item in covered), 2)
+    result["assets"] = assets
+    result["summary"] = {
+        "asset_count": len(assets),
+        "covered_asset_count": len(covered),
+        "open_asset_count": len(open_assets),
+        "missing_cost_asset_count": len(missing_cost),
+        "position_mismatch_asset_count": len(position_mismatches),
+        "canonical_quantity_asset_count": len(canonical_quantity_assets),
+        "broker_cost_asset_count": len(broker_cost_assets),
+        "uncalibrated_realized_asset_count": len([
+            item for item in covered if item.get("realized_pnl_status") == "UNCALIBRATED_BEFORE_BASELINE"
+        ]),
+        "uncalibrated_sell_count": sum(int(_to_float(item.get("uncalibrated_sell_count"))) for item in covered),
+        "realized_pnl_cny": round(sum(_to_float(item.get("realized_pnl_cny")) for item in covered), 2),
+        "unrealized_pnl_cny": round(sum(_to_float(item.get("unrealized_pnl_cny")) for item in covered), 2),
+        "total_pnl_cny": round(sum(_to_float(item.get("total_pnl_cny")) for item in covered), 2),
+        "market_value_cny": market_value_cny,
+        "covered_market_value_cny": covered_market_value_cny,
+        "market_value_coverage_pct": round(
+            covered_market_value_cny / market_value_cny * 100, 2
+        ) if market_value_cny > 0 else 0.0,
+        "sell_event_count": len(result.get("sell_events") or []),
+        "cost_method": "FIXED_BROKER_BASELINE_WITH_AVERAGE_COST_FALLBACK",
+        "canonical_source": "valuations.csv latest visible snapshot",
+    }
+    return result
 
 
 @app.get("/api/trades/history")
@@ -1706,7 +2428,6 @@ def undo_trade_action():
     redo_stack = _read_json_stack(storage_mgr.trade_redo_stack_path)
     entry = undo_stack.pop()
     _restore_trade_state(entry["before"])
-    _sync_assets_from_trade_positions()
     redo_stack.append(entry)
     _write_json_stack(storage_mgr.trade_undo_stack_path, undo_stack)
     _write_json_stack(storage_mgr.trade_redo_stack_path, redo_stack)
@@ -1722,7 +2443,6 @@ def redo_trade_action():
     undo_stack = _read_json_stack(storage_mgr.trade_undo_stack_path)
     entry = redo_stack.pop()
     _restore_trade_state(entry["after"])
-    _sync_assets_from_trade_positions()
     undo_stack.append(entry)
     _write_json_stack(storage_mgr.trade_undo_stack_path, undo_stack)
     _write_json_stack(storage_mgr.trade_redo_stack_path, redo_stack)
@@ -1791,32 +2511,23 @@ def bootstrap_trades_from_assets():
 
     if rows:
         storage_mgr._append_csv_safe(storage_mgr.trades_path, pd.DataFrame(rows), unique_cols=["uid"])
-        _sync_assets_from_trade_positions({str(row["asset_code"]).upper() for row in rows})
         _record_trade_action("bootstrap current assets", before_state, _capture_trade_state())
     return {"status": "success", "created": len(rows), "skipped": skipped}
 
 
 @app.get("/api/portfolio/timeseries")
-def get_portfolio_timeseries(start: Optional[str] = None, end: Optional[str] = None, freq: str = "daily"):
-    default_columns = [
-        "uid", "date", "asset_code", "asset_name", "market", "currency", "side", "quantity", "price",
-        "fee", "tax", "fee_source", "fx_rate", "gross_local", "net_local", "gross_cny", "net_cny", "source_type", "source_id", "notes"
-    ]
-    df = storage_mgr._read_csv_safe(storage_mgr.trades_path, default_columns)
-    if df.empty:
-        return []
-
+def get_portfolio_timeseries(start: Optional[str] = None, end: Optional[str] = None, freq: str = "monthly"):
     try:
-        rows = _build_portfolio_timeseries(df, start, end)
-        if freq.lower() in {"weekly", "week", "w"}:
-            rows = _resample_weekly(rows)
-        elif freq.lower() not in {"daily", "day", "d"}:
-            raise HTTPException(status_code=400, detail="freq must be daily or weekly")
-        return rows
+        return _build_valuation_portfolio_timeseries(start, end, freq)
     except HTTPException:
         raise
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.get("/api/portfolio/reconciliation")
+def get_portfolio_reconciliation():
+    return _build_portfolio_reconciliation()
 
 
 @app.get("/api/capital-rotations")
@@ -2119,7 +2830,7 @@ def _historical_price_assets() -> List[Dict[str, object]]:
 def _build_historical_prices_for_manager(manager: StorageManager) -> None:
     global storage_mgr, _historical_price_store
 
-    store = HistoricalPriceStore(manager.historical_prices_path)
+    store = _ensure_market_data_repository().prices if storage_mgr is manager else HistoricalPriceStore(manager.historical_prices_path)
     _historical_price_store = store
     registry.use_historical_price_store(store)
     previous_storage = storage_mgr
@@ -2134,18 +2845,26 @@ def _build_historical_prices_for_manager(manager: StorageManager) -> None:
             if not symbol or market not in {Market.US, Market.CN_A, Market.HK}:
                 store.advance_progress(symbol=symbol, market=market.value if isinstance(market, Market) else str(market), failed=True)
                 continue
-            result = registry.get_latest_price(
-                symbol,
-                market=market,
-                asset_type=AssetType.EQUITY,
-                as_of=date.today(),
-                mode="close",
-                allow_stale_days=30,
-                currency_hint=currency,
-            )
-            if result.ok:
-                store.upsert_result(symbol, market, date.today(), "close", result)
-            store.advance_progress(symbol=symbol, market=market.value, failed=not result.ok)
+            try:
+                result = registry.get_latest_price(
+                    symbol,
+                    market=market,
+                    asset_type=AssetType.EQUITY,
+                    as_of=date.today(),
+                    mode="close",
+                    allow_stale_days=30,
+                    currency_hint=currency,
+                )
+                if result.ok:
+                    store.upsert_result(symbol, market, date.today(), "close", result)
+                store.advance_progress(
+                    symbol=symbol,
+                    market=market.value,
+                    failed=not result.ok,
+                    error=str(result.error or "") if not result.ok else "",
+                )
+            except Exception as exc:
+                store.advance_progress(symbol=symbol, market=market.value, failed=True, error=str(exc))
     finally:
         storage_mgr = previous_storage
         if storage_mgr is manager:
@@ -3037,6 +3756,228 @@ def get_provider_market_cap(symbol: str, end_date: str):
     return {"status": "success", "data": {"ticker": normalized_symbol, "market_cap": payload["value"]}, "source": payload.get("source", "local"), "saved": bool(payload.get("saved", False))}
 
 
+def _valuation_columns() -> List[str]:
+    return [
+        "uid", "date", "asset_code", "asset_name", "asset_type", "layer", "market",
+        "currency", "quantity", "price", "fx_rate", "value_cny",
+    ]
+
+
+def _portfolio_history_columns() -> List[str]:
+    return ["date", "total_value_cny", "asset_count", "coverage_pct", "source", "notes"]
+
+
+def _read_portfolio_history_rows(start_date: date, end_date: date) -> List[Dict[str, object]]:
+    path = Path(storage_mgr.base_dir) / "portfolio_history.csv"
+    history = storage_mgr._read_csv_safe(path, _portfolio_history_columns())
+    if history.empty:
+        return []
+    work = history.copy()
+    work["_snapshot_date"] = pd.to_datetime(work["date"], errors="coerce").dt.date
+    work = work.dropna(subset=["_snapshot_date"])
+    work = work[(work["_snapshot_date"] >= start_date) & (work["_snapshot_date"] <= end_date)]
+    work = work.sort_values("_snapshot_date", kind="mergesort").drop_duplicates("_snapshot_date", keep="last")
+    return [
+        {
+            "date": row["_snapshot_date"].isoformat(),
+            "total_value_cny": round(_to_float(row.get("total_value_cny")), 2),
+            "holdings": [],
+            "asset_count": int(_to_float(row.get("asset_count"))),
+            "coverage_pct": round(_to_float(row.get("coverage_pct")) or 100.0, 2),
+            "source": str(row.get("source") or "restored_valuation_backup"),
+            "notes": str(row.get("notes") or ""),
+        }
+        for _, row in work.iterrows()
+    ]
+
+
+def _latest_valuation_frame(as_of: Optional[date] = None, include_hidden: bool = False) -> pd.DataFrame:
+    df = storage_mgr._read_csv_safe(storage_mgr.valuations_path, _valuation_columns())
+    if df.empty:
+        return df
+    work = df.copy()
+    work["_snapshot_date"] = pd.to_datetime(work["date"], errors="coerce").dt.date
+    work = work.dropna(subset=["_snapshot_date"])
+    if as_of is not None:
+        work = work[work["_snapshot_date"] <= as_of]
+    if work.empty:
+        return work
+    work["asset_code"] = work["asset_code"].fillna("").astype(str).str.upper()
+    work["_row_order"] = range(len(work))
+    work = work.sort_values(["_snapshot_date", "_row_order"], kind="mergesort")
+    work = work.drop_duplicates(subset=["asset_code"], keep="last")
+    if not include_hidden:
+        work = _filter_hidden_assets_df(work)
+    return work
+
+
+def _portfolio_snapshot_from_frame(snapshot_date: date, frame: pd.DataFrame, coverage_pct: float) -> Dict[str, object]:
+    holdings: List[Dict[str, object]] = []
+    for _, row in frame.iterrows():
+        quantity = _to_float(row.get("quantity"))
+        price = _to_float(row.get("price"))
+        fx_rate = _to_float(row.get("fx_rate")) or 1.0
+        value_cny = _to_float(row.get("value_cny"))
+        if not math.isfinite(value_cny):
+            value_cny = quantity * price * fx_rate
+        holdings.append({
+            "asset_code": str(row.get("asset_code") or "").upper(),
+            "asset_name": str(row.get("asset_name") or ""),
+            "asset_type": str(row.get("asset_type") or ""),
+            "layer": str(row.get("layer") or ""),
+            "market": str(row.get("market") or ""),
+            "currency": str(row.get("currency") or "CNY").upper(),
+            "quantity": round(quantity, 8),
+            "close_price": round(price, 6),
+            "price_source": "valuation_snapshot",
+            "fx_rate": round(fx_rate, 6),
+            "fx_source": "valuation_snapshot",
+            "market_value_cny": round(value_cny, 2),
+        })
+    holdings.sort(key=lambda item: _to_float(item.get("market_value_cny")), reverse=True)
+    return {
+        "date": snapshot_date.isoformat(),
+        "total_value_cny": round(sum(_to_float(item.get("market_value_cny")) for item in holdings), 2),
+        "holdings": holdings,
+        "asset_count": len(holdings),
+        "coverage_pct": round(coverage_pct, 2),
+        "source": "valuations_canonical",
+    }
+
+
+def _resample_snapshot_rows(rows: List[Dict[str, object]], freq: str) -> List[Dict[str, object]]:
+    normalized = str(freq or "monthly").strip().lower()
+    if normalized not in {"weekly", "week", "w", "monthly", "month", "m"}:
+        raise HTTPException(status_code=400, detail="freq must be weekly or monthly")
+    selected: Dict[str, Dict[str, object]] = {}
+    for row in rows:
+        row_date = date.fromisoformat(str(row.get("date")))
+        if normalized in {"weekly", "week", "w"}:
+            iso = row_date.isocalendar()
+            key = f"{iso.year}-W{iso.week:02d}"
+        else:
+            key = row_date.strftime("%Y-%m")
+        selected[key] = row
+    return list(selected.values())
+
+
+def _build_valuation_portfolio_timeseries(start: Optional[str], end: Optional[str], freq: str) -> List[Dict[str, object]]:
+    normalized_freq = str(freq or "monthly").strip().lower()
+    if normalized_freq not in {"weekly", "week", "w", "monthly", "month", "m"}:
+        raise HTTPException(status_code=400, detail="freq must be weekly or monthly")
+    requested_start = date.fromisoformat(start) if start else PORTFOLIO_TRACKING_START
+    start_date = max(requested_start, PORTFOLIO_TRACKING_START)
+    end_date = date.fromisoformat(end) if end else date.today()
+    if start_date > end_date:
+        raise HTTPException(status_code=400, detail="start must be <= end")
+    valuations = storage_mgr._read_csv_safe(storage_mgr.valuations_path, _valuation_columns())
+    if valuations.empty:
+        return _resample_snapshot_rows(_read_portfolio_history_rows(start_date, end_date), normalized_freq)
+    work = valuations.copy()
+    work["_snapshot_date"] = pd.to_datetime(work["date"], errors="coerce").dt.date
+    work = work.dropna(subset=["_snapshot_date"])
+    work["asset_code"] = work["asset_code"].fillna("").astype(str).str.upper()
+    work["_row_order"] = range(len(work))
+    work = work.sort_values(["_snapshot_date", "_row_order"], kind="mergesort")
+
+    latest = _latest_valuation_frame(include_hidden=False)
+    current_codes = {
+        str(row.get("asset_code") or "").upper()
+        for _, row in latest.iterrows()
+    }
+    if not current_codes:
+        return []
+    work = work[work["asset_code"].isin(current_codes)]
+
+    state: Dict[str, Dict[str, object]] = {}
+    rows: List[Dict[str, object]] = []
+    for snapshot_date, group in work.groupby("_snapshot_date", sort=True):
+        if snapshot_date > end_date:
+            break
+        for _, item in group.iterrows():
+            state[str(item.get("asset_code") or "").upper()] = item.to_dict()
+        covered = len(current_codes.intersection(state.keys()))
+        coverage_pct = covered / len(current_codes) * 100.0
+        if coverage_pct < 99.999:
+            continue
+        frame = pd.DataFrame([state[code] for code in current_codes])
+        frame = _filter_hidden_assets_df(frame)
+        snapshot = _portfolio_snapshot_from_frame(snapshot_date, frame, coverage_pct)
+        if snapshot_date >= start_date:
+            rows.append(snapshot)
+
+    if not rows:
+        current_date = max(latest["_snapshot_date"])
+        if current_date <= end_date and current_date >= start_date:
+            rows = [_portfolio_snapshot_from_frame(current_date, latest, 100.0)]
+
+    rows_by_date = {row["date"]: row for row in _read_portfolio_history_rows(start_date, end_date)}
+    rows_by_date.update({row["date"]: row for row in rows})
+    rows = [rows_by_date[key] for key in sorted(rows_by_date)]
+
+    sampled_rows = _resample_snapshot_rows(rows, normalized_freq)
+    previous_total: Optional[float] = None
+    previous_holdings: Dict[str, float] = {}
+    for row in sampled_rows:
+        total = _to_float(row.get("total_value_cny"))
+        holdings_map = {
+            str(item.get("asset_code") or "").upper(): _to_float(item.get("market_value_cny"))
+            for item in (row.get("holdings") or [])
+        }
+        row["change_cny"] = round(total - previous_total, 2) if previous_total is not None else 0.0
+        row["asset_changes"] = sorted([
+            {
+                "asset_code": code,
+                "change_cny": round(value - previous_holdings.get(code, 0.0), 2),
+            }
+            for code, value in holdings_map.items()
+        ], key=lambda item: abs(_to_float(item.get("change_cny"))), reverse=True)
+        previous_total = total
+        previous_holdings = holdings_map
+    return sampled_rows
+
+
+def _build_portfolio_reconciliation() -> Dict[str, object]:
+    canonical = _latest_valuation_frame(include_hidden=False)
+    canonical_map = {
+        str(row.get("asset_code") or "").upper(): row.to_dict()
+        for _, row in canonical.iterrows()
+    } if not canonical.empty else {}
+    trades = storage_mgr._read_csv_safe(storage_mgr.trades_path, _trade_columns())
+    replay_rows = _build_trade_position_summary(trades, chronological=True) if not trades.empty else []
+    replay_map = {str(item.get("asset_code") or "").upper(): item for item in replay_rows}
+    differences = []
+    canonical_overrides = []
+    for code in sorted(set(canonical_map) | set(replay_map)):
+        canonical_qty = _to_float(canonical_map.get(code, {}).get("quantity"))
+        replay_qty = _to_float(replay_map.get(code, {}).get("position_qty"))
+        delta = replay_qty - canonical_qty
+        if abs(delta) <= 1e-8:
+            continue
+        row = {
+            "asset_code": code,
+            "asset_name": str(canonical_map.get(code, {}).get("asset_name") or replay_map.get(code, {}).get("asset_name") or ""),
+            "canonical_quantity": round(canonical_qty, 8),
+            "trade_replay_quantity": round(replay_qty, 8),
+            "difference": round(delta, 8),
+        }
+        if code in canonical_map and _is_stock_asset(canonical_map[code]):
+            canonical_overrides.append({**row, "status": "CANONICAL_AUTHORITATIVE"})
+        else:
+            differences.append({**row, "status": "MISMATCH"})
+    return {
+        "status": "OK" if not differences else "NEEDS_REVIEW",
+        "canonical_source": "valuations.csv latest visible snapshot",
+        "comparison_source": "trades.csv chronological replay",
+        "canonical_asset_count": len(canonical_map),
+        "mismatch_count": len(differences),
+        "differences": differences,
+        "canonical_override_count": len(canonical_overrides),
+        "canonical_overrides": canonical_overrides,
+        "protect_canonical_positions": True,
+    }
+
+
 def _build_portfolio_timeseries(df: pd.DataFrame, start: Optional[str], end: Optional[str]) -> List[Dict[str, object]]:
     work = df.copy()
     work["date"] = pd.to_datetime(work["date"], errors="coerce").dt.date
@@ -3330,35 +4271,40 @@ def _realized_pnl_by_trade_uid(trades_df: pd.DataFrame) -> Dict[str, Dict[str, o
 
     realized: Dict[str, Dict[str, object]] = {}
     for asset_code, grp in work.groupby("asset_code"):
+        broker_reset = _broker_cost_reset_row(grp)
+        fixed_cost_local = _broker_fixed_cost_from_group(grp)
         quantity = 0.0
         cost_local = 0.0
         for _, row in grp.iterrows():
             side = str(row.get("side") or "").upper()
             q = _to_float(row.get("quantity"))
             net_local = _to_float(row.get("net_local"))
+            uses_fixed_cost = fixed_cost_local > 0 and _trade_is_after_reset(row, broker_reset)
             if side == "BUY":
                 quantity += q
-                cost_local += net_local
+                cost_local = quantity * fixed_cost_local if uses_fixed_cost else cost_local + net_local
                 continue
             if side == "RESET":
                 quantity = q
-                cost_local = net_local
+                is_broker_reset = broker_reset is not None and int(row["_row_order"]) == int(broker_reset["_row_order"])
+                cost_local = quantity * fixed_cost_local if is_broker_reset else net_local
                 continue
             if side != "SELL" or quantity <= 0:
                 continue
             sell_qty = min(q, quantity)
-            avg_local = cost_local / quantity if quantity else 0.0
+            avg_local = fixed_cost_local if uses_fixed_cost else (cost_local / quantity if quantity else 0.0)
             pnl_local = net_local - avg_local * sell_qty
             fx_rate = _trade_fx_to_cny(row.to_dict())
-            realized[str(row.get("uid") or "")] = {
-                "asset_code": asset_code,
-                "realized_pnl_local": round(pnl_local, 6),
-                "realized_pnl_cny": round(pnl_local * fx_rate, 2),
-                "cost_released_local": round(avg_local * sell_qty, 6),
-                "cost_released_cny": round(avg_local * sell_qty * fx_rate, 2),
-                "proceeds_local": round(net_local, 6),
-                "proceeds_cny": round(net_local * fx_rate, 2),
-            }
+            if fixed_cost_local <= 0 or uses_fixed_cost:
+                realized[str(row.get("uid") or "")] = {
+                    "asset_code": asset_code,
+                    "realized_pnl_local": round(pnl_local, 6),
+                    "realized_pnl_cny": round(pnl_local * fx_rate, 2),
+                    "cost_released_local": round(avg_local * sell_qty, 6),
+                    "cost_released_cny": round(avg_local * sell_qty * fx_rate, 2),
+                    "proceeds_local": round(net_local, 6),
+                    "proceeds_cny": round(net_local * fx_rate, 2),
+                }
             cost_local -= avg_local * sell_qty
             quantity -= sell_qty
             if abs(quantity) < 1e-10:
@@ -3557,15 +4503,24 @@ def _capture_trade_state() -> Dict[str, Optional[str]]:
     }
 
 
+def _capture_portfolio_adjustment_state() -> Dict[str, Optional[str]]:
+    state = _capture_trade_state()
+    state["cashflows_csv"] = storage_mgr.cashflows_path.read_text(encoding="utf-8") if storage_mgr.cashflows_path.exists() else None
+    return state
+
+
 def _restore_trade_state(state: Dict[str, Optional[str]]) -> None:
     for key, path in [
         ("trades_csv", storage_mgr.trades_path),
         ("valuations_csv", storage_mgr.valuations_path),
+        ("cashflows_csv", storage_mgr.cashflows_path),
         ("asset_visibility_csv", storage_mgr.asset_visibility_path),
         ("rebalance_events_csv", storage_mgr.rebalance_events_path),
         ("rebalance_orders_csv", storage_mgr.rebalance_orders_path),
         ("capital_rotations_csv", storage_mgr.capital_rotations_path),
     ]:
+        if key not in state:
+            continue
         content = state.get(key)
         if content is None:
             path.unlink(missing_ok=True)
@@ -3673,13 +4628,17 @@ def _filter_hidden_assets_df(df: pd.DataFrame) -> pd.DataFrame:
     if df.empty or "asset_code" not in df.columns:
         return df
     visibility = _asset_visibility_map()
-    if not visibility:
-        return df
     work = df.copy()
     work["asset_code"] = work["asset_code"].astype(str).str.upper()
-    keep_mask = work["asset_code"].map(
-        lambda code: visibility.get(code, {}).get("visibility", "VISIBLE") not in {"HIDDEN", "ARCHIVED"}
-    )
+    keep_mask = pd.Series(True, index=work.index)
+    if "quantity" in work.columns:
+        positive = pd.to_numeric(work["quantity"], errors="coerce").fillna(0.0) > 1e-8
+        broker_cash = work["asset_code"].isin({item["asset_code"] for item in BROKER_CASH_ACCOUNTS.values()})
+        keep_mask &= positive | broker_cash
+    if visibility:
+        keep_mask &= work["asset_code"].map(
+            lambda code: visibility.get(code, {}).get("visibility", "VISIBLE") not in {"HIDDEN", "ARCHIVED"}
+        )
     return work[keep_mask]
 
 
@@ -3779,6 +4738,61 @@ def _upsert_asset_reset_trade(asset_row: Dict[str, object]) -> None:
     df.to_csv(storage_mgr.trades_path, index=False)
 
 
+def _apply_trade_to_canonical_position(trade_row: Dict[str, object], reverse: bool = False) -> Dict[str, object]:
+    code = str(trade_row.get("asset_code") or "").strip().upper()
+    side = str(trade_row.get("side") or "").strip().upper()
+    if not code or side not in {"BUY", "SELL"}:
+        raise ValueError("canonical position update requires BUY or SELL with an asset code")
+
+    latest_frame = _latest_valuation_frame(include_hidden=True)
+    latest_map = {
+        str(row.get("asset_code") or "").upper(): row.to_dict()
+        for _, row in latest_frame.iterrows()
+    } if not latest_frame.empty else {}
+    existing = latest_map.get(code, {})
+    current_quantity = _to_float(existing.get("quantity"))
+    quantity_delta = _to_float(trade_row.get("quantity")) * (1.0 if side == "BUY" else -1.0)
+    if reverse:
+        quantity_delta *= -1.0
+    updated_quantity = current_quantity + quantity_delta
+    if updated_quantity < -1e-8:
+        raise ValueError(
+            f"{code}持仓不足：正式持仓 {current_quantity:g}，本次变动 {quantity_delta:g}"
+        )
+    updated_quantity = max(updated_quantity, 0.0)
+
+    currency = str(existing.get("currency") or trade_row.get("currency") or "CNY").upper()
+    market = str(existing.get("market") or trade_row.get("market") or "")
+    price = _to_float(existing.get("price")) or _to_float(trade_row.get("price"))
+    fx_rate = _to_float(existing.get("fx_rate")) or _trade_fx_to_cny(trade_row)
+    if existing:
+        snapshot_date = max(date.today().isoformat(), str(existing.get("date") or "")[:10])
+    else:
+        snapshot_date = str(trade_row.get("date") or date.today().isoformat())[:10]
+    row = {
+        "uid": str(existing.get("uid") or f"canonical-{code}"),
+        "date": snapshot_date,
+        "asset_code": code,
+        "asset_name": str(existing.get("asset_name") or trade_row.get("asset_name") or code),
+        "asset_type": str(existing.get("asset_type") or "单只股票 (Stock)"),
+        "layer": str(existing.get("layer") or "第三层"),
+        "market": market,
+        "currency": currency,
+        "quantity": round(updated_quantity, 8),
+        "price": price,
+        "fx_rate": fx_rate,
+        "value_cny": round(updated_quantity * price * fx_rate, 2),
+    }
+    storage_mgr._append_csv_safe(
+        storage_mgr.valuations_path, pd.DataFrame([row]), unique_cols=["date", "asset_code"]
+    )
+    if updated_quantity > 1e-8:
+        _set_asset_visibility(code, "VISIBLE", "canonical position updated from trade")
+    else:
+        _set_asset_visibility(code, "ARCHIVED", "canonical position closed by trade")
+    return row
+
+
 def _sync_assets_from_trade_positions(asset_codes: Optional[set] = None) -> None:
     trades_df = storage_mgr._read_csv_safe(storage_mgr.trades_path, _trade_columns())
     if trades_df.empty:
@@ -3807,7 +4821,9 @@ def _sync_assets_from_trade_positions(asset_codes: Optional[set] = None) -> None
         if quantity > 0 and current_visibility in {"HIDDEN", "ARCHIVED"}:
             _set_asset_visibility(summary["asset_code"], "VISIBLE", "auto restored after new position")
             current_visibility = "VISIBLE"
-        if quantity <= 0 and current_visibility in {"HIDDEN", "ARCHIVED"}:
+        if quantity <= 1e-8:
+            if current_visibility not in {"HIDDEN", "ARCHIVED"}:
+                _set_asset_visibility(summary["asset_code"], "ARCHIVED", "auto archived after position closed")
             continue
 
         existing = latest_assets.get(summary["asset_code"], {})
@@ -3833,7 +4849,76 @@ def _sync_assets_from_trade_positions(asset_codes: Optional[set] = None) -> None
         storage_mgr._append_csv_safe(storage_mgr.valuations_path, pd.DataFrame(rows), unique_cols=["date", "asset_code"])
 
 
-def _build_trade_position_summary(df: pd.DataFrame) -> List[Dict[str, object]]:
+def _adjust_broker_cash_balance(account_code: str, currency: str, amount_delta: float, as_of: str) -> Dict[str, Any]:
+    normalized_currency = str(currency or "CNY").upper()
+    account = BROKER_CASH_ACCOUNTS.get(normalized_currency)
+    if not account or str(account_code or "").strip().upper() != account["asset_code"]:
+        raise ValueError(f"unsupported broker cash settlement account: {account_code}")
+    valuations = storage_mgr._read_csv_safe(storage_mgr.valuations_path, [
+        "uid", "date", "asset_code", "asset_name", "asset_type", "layer", "market",
+        "currency", "quantity", "price", "fx_rate", "value_cny",
+    ])
+    rows = valuations[
+        valuations["asset_code"].astype(str).str.upper().eq(account["asset_code"])
+    ] if not valuations.empty else pd.DataFrame()
+    current = _to_float(rows.sort_values("date").iloc[-1].get("quantity")) if not rows.empty else 0.0
+    updated = round(current + _to_float(amount_delta), 6)
+    if updated < -1e-8:
+        raise ValueError(f"{account['asset_name']}余额不足：当前 {current:g}，本次变动 {amount_delta:g}")
+    fx_rate = _latest_asset_fx(normalized_currency, 1.0 if normalized_currency == "CNY" else 0.0)
+    row = {
+        "uid": f"broker-cash-{normalized_currency.lower()}",
+        "date": str(as_of),
+        "asset_code": account["asset_code"],
+        "asset_name": account["asset_name"],
+        "asset_type": "现金 (Cash)",
+        "layer": "第一层",
+        "market": "股票账户现金",
+        "currency": normalized_currency,
+        "quantity": max(updated, 0.0),
+        "price": 1.0,
+        "fx_rate": fx_rate,
+        "value_cny": round(max(updated, 0.0) * fx_rate, 2),
+    }
+    storage_mgr._append_csv_safe(
+        storage_mgr.valuations_path, pd.DataFrame([row]), unique_cols=["date", "asset_code"]
+    )
+    _set_asset_visibility(account["asset_code"], "VISIBLE", "broker cash settlement account")
+    return row
+
+
+def _broker_cost_reset_row(grp: pd.DataFrame):
+    if "source_type" not in grp.columns:
+        return None
+    resets = grp[
+        grp["source_type"].fillna("").astype(str).str.lower().eq("broker_cost_reconciliation")
+        & grp["side"].fillna("").astype(str).str.upper().eq("RESET")
+    ]
+    if resets.empty:
+        return None
+    return resets.iloc[-1]
+
+
+def _broker_fixed_cost_from_group(grp: pd.DataFrame) -> float:
+    row = _broker_cost_reset_row(grp)
+    if row is None:
+        return 0.0
+    price = _to_float(row.get("price"))
+    quantity = _to_float(row.get("quantity"))
+    return price if price > 0 else (_to_float(row.get("net_local")) / quantity if quantity > 0 else 0.0)
+
+
+def _trade_is_after_reset(row, reset_row) -> bool:
+    if reset_row is None:
+        return False
+    return (
+        str(row.get("date") or ""), int(_to_float(row.get("_row_order")))
+    ) > (
+        str(reset_row.get("date") or ""), int(_to_float(reset_row.get("_row_order")))
+    )
+
+
+def _build_trade_position_summary(df: pd.DataFrame, chronological: bool = True) -> List[Dict[str, object]]:
     if df.empty:
         return []
 
@@ -3843,14 +4928,21 @@ def _build_trade_position_summary(df: pd.DataFrame) -> List[Dict[str, object]]:
             work[col] = pd.to_numeric(work[col], errors="coerce").fillna(0.0)
     work["asset_code"] = work["asset_code"].astype(str).str.upper()
     work["side"] = work["side"].astype(str).str.upper()
+    if "source_type" not in work.columns:
+        work["source_type"] = ""
     work["_row_order"] = range(len(work))
-    work = work.sort_values(["asset_code", "_row_order"], ascending=[True, True])
+    work["_trade_date"] = pd.to_datetime(work.get("date"), errors="coerce")
+    sort_columns = ["asset_code", "_trade_date", "_row_order"] if chronological else ["asset_code", "_row_order"]
+    work = work.sort_values(sort_columns, kind="mergesort")
 
     summaries: List[Dict[str, object]] = []
     for asset_code, grp in work.groupby("asset_code"):
+        broker_reset = _broker_cost_reset_row(grp)
+        fixed_cost_local = _broker_fixed_cost_from_group(grp)
         quantity = 0.0
         cost_local = 0.0
         realized_local = 0.0
+        uncalibrated_sell_count = 0
         warnings: List[str] = []
 
         last_row = grp.iloc[-1]
@@ -3858,15 +4950,17 @@ def _build_trade_position_summary(df: pd.DataFrame) -> List[Dict[str, object]]:
             side = row["side"]
             q = float(row["quantity"])
             net_local = float(row.get("net_local", 0.0))
+            uses_fixed_cost = fixed_cost_local > 0 and _trade_is_after_reset(row, broker_reset)
 
             if side == "BUY":
                 quantity += q
-                cost_local += net_local
+                cost_local = quantity * fixed_cost_local if uses_fixed_cost else cost_local + net_local
                 continue
 
             if side == "RESET":
                 quantity = q
-                cost_local = net_local
+                is_broker_reset = broker_reset is not None and int(row["_row_order"]) == int(broker_reset["_row_order"])
+                cost_local = quantity * fixed_cost_local if is_broker_reset else net_local
                 continue
 
             if side != "SELL":
@@ -3881,8 +4975,11 @@ def _build_trade_position_summary(df: pd.DataFrame) -> List[Dict[str, object]]:
             if q > quantity:
                 warnings.append(f"SELL qty {q:.4f} exceeds position {quantity:.4f} on {row['date']}")
 
-            avg_local_before_sell = cost_local / quantity if quantity else 0.0
-            realized_local += net_local - avg_local_before_sell * sell_qty
+            avg_local_before_sell = fixed_cost_local if uses_fixed_cost else (cost_local / quantity if quantity else 0.0)
+            if fixed_cost_local > 0 and not uses_fixed_cost:
+                uncalibrated_sell_count += 1
+            else:
+                realized_local += net_local - avg_local_before_sell * sell_qty
 
             cost_local -= avg_local_before_sell * sell_qty
             quantity -= sell_qty
@@ -3891,7 +4988,9 @@ def _build_trade_position_summary(df: pd.DataFrame) -> List[Dict[str, object]]:
                 quantity = 0.0
                 cost_local = 0.0
 
-        avg_cost_local = cost_local / quantity if quantity > 0 else 0.0
+        if fixed_cost_local > 0 and quantity > 0:
+            cost_local = quantity * fixed_cost_local
+        avg_cost_local = fixed_cost_local if fixed_cost_local > 0 and quantity > 0 else (cost_local / quantity if quantity > 0 else 0.0)
 
         summaries.append({
             "asset_code": asset_code,
@@ -3906,6 +5005,9 @@ def _build_trade_position_summary(df: pd.DataFrame) -> List[Dict[str, object]]:
             "realized_pnl_local": round(realized_local, 6),
             "realized_pnl_cny": 0.0,
             "trade_count": int(len(grp)),
+            "cost_source": "BROKER_FIXED_BASELINE" if fixed_cost_local > 0 else "TRADE_AVERAGE_COST",
+            "realized_pnl_status": "UNCALIBRATED_BEFORE_BASELINE" if uncalibrated_sell_count > 0 else "OK",
+            "uncalibrated_sell_count": uncalibrated_sell_count,
             "warnings": warnings,
         })
 
@@ -3946,7 +5048,7 @@ def _build_asset_performance(df: pd.DataFrame) -> Dict[str, object]:
     for col in ["quantity", "price", "fee", "tax", "fx_rate", "net_local"]:
         if col in work.columns:
             work[col] = pd.to_numeric(work[col], errors="coerce").fillna(0.0)
-    for col in ["uid", "date", "asset_code", "asset_name", "market", "currency", "side", "notes"]:
+    for col in ["uid", "date", "asset_code", "asset_name", "market", "currency", "side", "source_type", "notes"]:
         if col not in work.columns:
             work[col] = ""
         work[col] = work[col].fillna("").astype(str)
@@ -3960,15 +5062,20 @@ def _build_asset_performance(df: pd.DataFrame) -> Dict[str, object]:
     sell_events: List[Dict[str, object]] = []
 
     for asset_code, grp in work.groupby("asset_code"):
+        broker_reset = _broker_cost_reset_row(grp)
+        fixed_cost_local = _broker_fixed_cost_from_group(grp)
         quantity = 0.0
         cost_local = 0.0
         weighted_entry_ordinal = 0.0
         realized_local = 0.0
+        realized_cny = 0.0
+        uncalibrated_sell_count = 0
         total_buy_local = 0.0
         total_sell_local = 0.0
         total_fees_local = 0.0
         buy_count = 0
         sell_count = 0
+        cost_source = "BROKER_FIXED_BASELINE" if fixed_cost_local > 0 else "TRADE_AVERAGE_COST"
         first_trade_date = ""
         last_trade_date = ""
         last_row = grp.iloc[-1]
@@ -3986,12 +5093,13 @@ def _build_asset_performance(df: pd.DataFrame) -> Dict[str, object]:
             net_local = _to_float(row.get("net_local"))
             fee_local = _to_float(row.get("fee")) + _to_float(row.get("tax"))
             total_fees_local += fee_local
+            uses_fixed_cost = fixed_cost_local > 0 and _trade_is_after_reset(row, broker_reset)
 
             if side == "BUY":
                 previous_cost = cost_local
                 quantity += q
-                cost_local += net_local
-                total_buy_local += net_local
+                cost_local = quantity * fixed_cost_local if uses_fixed_cost else cost_local + net_local
+                total_buy_local += q * fixed_cost_local if uses_fixed_cost else net_local
                 buy_count += 1
                 if cost_local > 0 and trade_ordinal:
                     weighted_entry_ordinal = (
@@ -4001,8 +5109,11 @@ def _build_asset_performance(df: pd.DataFrame) -> Dict[str, object]:
 
             if side == "RESET":
                 quantity = q
-                cost_local = net_local
+                is_broker_reset = broker_reset is not None and int(row["_row_order"]) == int(broker_reset["_row_order"])
+                cost_local = quantity * fixed_cost_local if is_broker_reset else net_local
                 weighted_entry_ordinal = float(trade_ordinal or 0)
+                if fixed_cost_local <= 0:
+                    cost_source = "POSITION_RESET"
                 continue
 
             if side != "SELL" or quantity <= 0:
@@ -4010,10 +5121,9 @@ def _build_asset_performance(df: pd.DataFrame) -> Dict[str, object]:
 
             sell_count += 1
             sell_qty = min(q, quantity)
-            avg_local_before_sell = cost_local / quantity if quantity else 0.0
+            avg_local_before_sell = fixed_cost_local if uses_fixed_cost else (cost_local / quantity if quantity else 0.0)
             sold_cost_local = avg_local_before_sell * sell_qty
             pnl_local = net_local - sold_cost_local
-            realized_local += pnl_local
             total_sell_local += net_local
 
             entry_date = _ordinal_date(weighted_entry_ordinal)
@@ -4023,25 +5133,32 @@ def _build_asset_performance(df: pd.DataFrame) -> Dict[str, object]:
             return_pct = (pnl_local / sold_cost_local) if sold_cost_local > 0 else 0.0
             annualized = _annualized_return(return_pct, holding_days)
             fx_rate = _trade_fx_to_cny(row.to_dict())
-            sell_events.append({
-                "uid": str(row.get("uid") or ""),
-                "date": trade_date,
-                "asset_code": asset_code,
-                "asset_name": str(row.get("asset_name") or ""),
-                "market": str(row.get("market") or ""),
-                "currency": str(row.get("currency") or ""),
-                "quantity": round(sell_qty, 8),
-                "avg_cost_local": round(avg_local_before_sell, 6),
-                "sold_cost_local": round(sold_cost_local, 6),
-                "proceeds_local": round(net_local, 6),
-                "realized_pnl_local": round(pnl_local, 6),
-                "realized_pnl_cny": round(pnl_local * fx_rate, 2),
-                "return_pct": round(return_pct * 100, 2),
-                "annualized_return_pct": round(annualized, 2) if annualized is not None else None,
-                "holding_days": holding_days,
-                "avg_entry_date": entry_date,
-                "notes": str(row.get("notes") or ""),
-            })
+            pnl_cny = round(pnl_local * fx_rate, 2)
+            if fixed_cost_local > 0 and not uses_fixed_cost:
+                uncalibrated_sell_count += 1
+            else:
+                realized_local += pnl_local
+                realized_cny += pnl_cny
+                sell_events.append({
+                    "uid": str(row.get("uid") or ""),
+                    "date": trade_date,
+                    "asset_code": asset_code,
+                    "asset_name": str(row.get("asset_name") or ""),
+                    "market": str(row.get("market") or ""),
+                    "currency": str(row.get("currency") or ""),
+                    "quantity": round(sell_qty, 8),
+                    "avg_cost_local": round(avg_local_before_sell, 6),
+                    "sold_cost_local": round(sold_cost_local, 6),
+                    "proceeds_local": round(net_local, 6),
+                    "realized_pnl_local": round(pnl_local, 6),
+                    "realized_pnl_cny": pnl_cny,
+                    "return_pct": round(return_pct * 100, 2),
+                    "annualized_return_pct": round(annualized, 2) if annualized is not None else None,
+                    "holding_days": holding_days,
+                    "avg_entry_date": entry_date,
+                    "notes": str(row.get("notes") or ""),
+                    "cost_source": "BROKER_FIXED_BASELINE" if fixed_cost_local > 0 else "TRADE_AVERAGE_COST",
+                })
 
             cost_local -= sold_cost_local
             quantity -= sell_qty
@@ -4056,10 +5173,14 @@ def _build_asset_performance(df: pd.DataFrame) -> Dict[str, object]:
         fallback_price = _to_float(latest.get("price")) or (cost_local / quantity if quantity > 0 else _to_float(last_row.get("price")))
         current_price = _latest_asset_price(asset_code, market, currency, fallback_price) if quantity > 0 else fallback_price
         fx_rate = _latest_asset_fx(currency, _to_float(latest.get("fx_rate")) or 1.0)
+        if fixed_cost_local > 0 and quantity > 0:
+            cost_local = quantity * fixed_cost_local
         market_value_local = quantity * current_price
         unrealized_local = market_value_local - cost_local if quantity > 0 else 0.0
         total_pnl_local = realized_local + unrealized_local
-        avg_cost_local = cost_local / quantity if quantity > 0 else 0.0
+        unrealized_cny = round(unrealized_local * fx_rate, 2)
+        total_pnl_cny = round(realized_cny + unrealized_cny, 2)
+        avg_cost_local = fixed_cost_local if fixed_cost_local > 0 and quantity > 0 else (cost_local / quantity if quantity > 0 else 0.0)
         current_return_pct = (unrealized_local / cost_local) if cost_local > 0 else 0.0
         current_holding_days = 0
         today_ord = date.today().toordinal()
@@ -4085,11 +5206,11 @@ def _build_asset_performance(df: pd.DataFrame) -> Dict[str, object]:
             "market_value_local": round(market_value_local, 6),
             "market_value_cny": round(market_value_local * fx_rate, 2),
             "realized_pnl_local": round(realized_local, 6),
-            "realized_pnl_cny": round(realized_local * fx_rate, 2),
+            "realized_pnl_cny": round(realized_cny, 2),
             "unrealized_pnl_local": round(unrealized_local, 6),
-            "unrealized_pnl_cny": round(unrealized_local * fx_rate, 2),
+            "unrealized_pnl_cny": unrealized_cny,
             "total_pnl_local": round(total_pnl_local, 6),
-            "total_pnl_cny": round(total_pnl_local * fx_rate, 2),
+            "total_pnl_cny": total_pnl_cny,
             "current_return_pct": round(current_return_pct * 100, 2),
             "current_annualized_return_pct": round(current_annualized, 2) if current_annualized is not None else None,
             "lifecycle_return_pct": round(lifecycle_return_pct * 100, 2),
@@ -4106,7 +5227,10 @@ def _build_asset_performance(df: pd.DataFrame) -> Dict[str, object]:
             "total_sell_local": round(total_sell_local, 6),
             "total_fees_local": round(total_fees_local, 6),
             "status": "OPEN" if quantity > 0 else "CLOSED",
-            "cost_method": "AVERAGE_COST",
+            "cost_method": "FIXED_BROKER_BASELINE" if fixed_cost_local > 0 else "AVERAGE_COST",
+            "cost_source": cost_source,
+            "realized_pnl_status": "UNCALIBRATED_BEFORE_BASELINE" if uncalibrated_sell_count > 0 else "OK",
+            "uncalibrated_sell_count": uncalibrated_sell_count,
         })
 
     assets.sort(key=lambda item: _to_float(item.get("total_pnl_cny")), reverse=True)
@@ -4217,7 +5341,6 @@ def add_or_update_asset(entry: AssetEntry):
         storage_mgr._append_csv_safe(storage_mgr.valuations_path, df, unique_cols=["uid"])
         if _is_stock_asset(new_row):
             _upsert_asset_reset_trade(new_row)
-            _sync_assets_from_trade_positions({str(new_row["asset_code"]).upper()})
             _record_trade_action(f"asset reset {new_row['asset_code']}", before_state, _capture_trade_state())
         return {"status": "success", "message": f"成功保存 {c_str}", "data": new_row}
     except Exception as e:
@@ -4297,7 +5420,6 @@ def _refresh_today_analysis_snapshot() -> None:
     if not storage_mgr.valuations_path.exists():
         return
 
-    _sync_assets_from_trade_positions()
     df = pd.read_csv(storage_mgr.valuations_path)
     if df.empty:
         return
@@ -4790,6 +5912,7 @@ def delete_rebalance(rebalance_id: str):
         status = str(event_row.get("status") or "").upper()
         orders_match = orders_df[orders_df["rebalance_id"].astype(str) == rebalance_key]
         touched_codes: set[str] = set()
+        linked_trades = pd.DataFrame()
 
         if status == "EXECUTED":
             trades_df = storage_mgr._read_csv_safe(storage_mgr.trades_path, _trade_columns())
@@ -4820,10 +5943,9 @@ def delete_rebalance(rebalance_id: str):
         else:
             orders_df.to_csv(storage_mgr.rebalance_orders_path, index=False)
 
-        if touched_codes:
-            _sync_assets_from_trade_positions(touched_codes)
-            codes_without_position = {code for code in touched_codes if _asset_current_position_qty(code) <= 0}
-            _drop_latest_asset_snapshots(codes_without_position)
+        if status == "EXECUTED" and not linked_trades.empty:
+            for trade in linked_trades.fillna("").to_dict(orient="records"):
+                _apply_trade_to_canonical_position(trade, reverse=True)
 
         _record_trade_action(f"undo rebalance {rebalance_key}", before_state, _capture_trade_state())
         return {"status": "success", "deleted": rebalance_key}
@@ -4915,7 +6037,8 @@ def execute_rebalance(rebalance_id: str, payload: RebalanceExecuteRequest):
         events_df.loc[event_match.index[-1], "note"] = event_note
         events_df.to_csv(storage_mgr.rebalance_events_path, index=False)
         orders_df.to_csv(storage_mgr.rebalance_orders_path, index=False)
-        _sync_assets_from_trade_positions(touched_codes)
+        for trade in trade_rows:
+            _apply_trade_to_canonical_position(trade)
         _record_trade_action(f"execute rebalance {rebalance_id}", before_state, _capture_trade_state())
         return {"status": "success", "created": len(trade_rows), "rebalance_id": rebalance_id}
     except HTTPException:

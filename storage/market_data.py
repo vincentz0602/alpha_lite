@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from storage.historical_prices import HistoricalPriceStore
+from storage.atomic_io import replace_with_retry
 from providers.contracts import Market, ProviderResult
 
 
@@ -147,7 +148,7 @@ class HistoricalFxStore:
                 writer.writeheader()
                 for row in rows:
                     writer.writerow({column: row.get(column, "") for column in HISTORICAL_FX_COLUMNS})
-            temp_path.replace(self.path)
+            replace_with_retry(temp_path, self.path)
             self._file_signature = self._current_signature()
             self._loaded = True
         finally:
